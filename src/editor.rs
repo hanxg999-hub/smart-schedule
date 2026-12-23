@@ -1,0 +1,848 @@
+use crate::{
+    charts::*,
+    forms::{Bill, Setup, Task},
+    plan::*,
+    storage::Store,
+    *,
+};
+use eframe::egui::{self, Context, Key, ViewportCommand};
+use std::{
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender, channel},
+    },
+    time::Duration,
+};
+#[derive(Clone, Copy, PartialEq)]
+pub enum Popup {
+    None,
+    Editor,
+    Settings,
+    Library,
+    Delete,
+    Export,
+    Guard,
+    Bill,
+    Info,
+    Records,
+    Baseline,
+    Help,
+}
+#[derive(Clone)]
+pub enum Action {
+    Exit,
+    New,
+    Open(PathBuf),
+    Example,
+    Stored(String, bool),
+    Bill,
+    UseBill(V),
+}
+pub enum Reply {
+    Opened(Arc<Plan>, Vec<String>, bool),
+    Saved(V, bool, u64),
+    Library(V, V),
+    Notice(String),
+    Bill(V),
+    Model(V),
+}
+pub struct App {
+    pub ctx: Context,
+    pub root: PathBuf,
+    pub db: Option<Arc<Store>>,
+    pub plan: Arc<Plan>,
+    pub undo: Vec<Arc<State>>,
+    pub redo: Vec<Arc<State>>,
+    pub style: Style,
+    pub stamp: V,
+    pub selected: Option<usize>,
+    pub filter: String,
+    pub critical: bool,
+    pub group: String,
+    pub groups: Vec<String>,
+    pub rows: Vec<usize>,
+    pub order: Vec<usize>,
+    pub scroll: Option<f32>,
+    pub curves: Option<Curves>,
+    pub modal: Popup,
+    pub task: Task,
+    pub setup: Setup,
+    pub bill: Bill,
+    pub lib: V,
+    pub drafts: V,
+    pub browse_drafts: bool,
+    pub pending: Option<Action>,
+    pub next: Option<Action>,
+    pub err: String,
+    pub message: String,
+    pub notes: Vec<String>,
+    pub dirty: bool,
+    pub revision: u64,
+    pub last_change: Option<Instant>,
+    pub busy: String,
+    pub closing: bool,
+    pub started: Instant,
+    pub render: String,
+    pub qa: Option<qa::Capture>,
+    pub records: String,
+    pub frame_ms: f64,
+    pub visible_count: usize,
+    pub selected_format: usize,
+    pub curve_job: Option<(u64, Style, Receiver<Curves>)>,
+    pub previous_modal: Popup,
+    pub graph_wait: bool,
+    pub search_focus: bool,
+    pub drag_origin: Option<egui::Pos2>,
+    pub demo: bool,
+    tx: Sender<Result<Reply>>,
+    rx: Receiver<Result<Reply>>,
+}
+impl App {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        root: PathBuf,
+        base: PathBuf,
+        started: Instant,
+        qa: Option<qa::Capture>,
+        initial: Option<PathBuf>,
+    ) -> Self {
+        c_ui::configure(&cc.egui_ctx);
+        let render = cc
+            .wgpu_render_state
+            .as_ref()
+            .map(|s| {
+                let a = s.adapter.get_info();
+                format!("{} · {:?}", a.name, a.backend)
+            })
+            .or_else(|| {
+                cc.gl.as_ref().map(|gl| {
+                    use eframe::glow::{HasContext, RENDERER};
+                    // SAFETY: 当前线程持有 eframe 初始化的有效绘图上下文。
+                    format!("{} · OpenGL", unsafe { gl.get_parameter_string(RENDERER) })
+                })
+            })
+            .unwrap_or_default();
+        Self::with_context(
+            cc.egui_ctx.clone(),
+            root,
+            base,
+            started,
+            qa,
+            initial,
+            render,
+        )
+    }
+    fn with_context(
+        ctx: Context,
+        root: PathBuf,
+        base: PathBuf,
+        started: Instant,
+        qa: Option<qa::Capture>,
+        initial: Option<PathBuf>,
+        render: String,
+    ) -> Self {
+        let (tx, rx) = channel();
+        let db = Store::new(base);
+        let (err, db) = match db {
+            Ok(db) => (String::new(), Some(Arc::new(db))),
+            Err(e) => (e.1, None),
+        };
+        let mut app = Self {
+            ctx,
+            root,
+            db,
+            plan: example(),
+            undo: vec![],
+            redo: vec![],
+            style: Style::default(),
+            stamp: json!({}),
+            selected: None,
+            filter: String::new(),
+            critical: false,
+            group: String::new(),
+            groups: vec![],
+            rows: vec![],
+            order: vec![],
+            scroll: None,
+            curves: None,
+            modal: Popup::None,
+            task: Task::default(),
+            setup: Setup::default(),
+            bill: Bill::default(),
+            lib: V::Null,
+            drafts: V::Null,
+            browse_drafts: false,
+            pending: None,
+            next: None,
+            err,
+            message: "可直接编辑船闸示例，或从工程库打开已有计划".into(),
+            notes: vec![],
+            dirty: false,
+            revision: 0,
+            last_change: None,
+            busy: String::new(),
+            closing: false,
+            started,
+            render,
+            qa,
+            records: String::new(),
+            frame_ms: 0.,
+            visible_count: 0,
+            selected_format: 0,
+            curve_job: None,
+            previous_modal: Popup::None,
+            graph_wait: false,
+            search_focus: false,
+            drag_origin: None,
+            demo: true,
+            tx,
+            rx,
+        };
+        app.reindex();
+        if let Some(input) = initial {
+            app.perform(Action::Open(input))
+        } else if app.qa.is_none()
+            && let Some(db) = app.db.clone()
+        {
+            app.worker("读取最近工程", move || {
+                if db.has_current() {
+                    Ok(Reply::Opened(
+                        Plan::open(db.current()?["project"].take(), false)?.0,
+                        vec![],
+                        true,
+                    ))
+                } else {
+                    Ok(Reply::Notice(
+                        "船闸示例可直接编辑，保存后生成独立工程".into(),
+                    ))
+                }
+            });
+        }
+        app
+    }
+    pub fn worker(&mut self, s: &str, f: impl FnOnce() -> Result<Reply> + Send + 'static) {
+        if !self.busy.is_empty() {
+            self.err = "正在处理上一项操作，请稍候。".into();
+            return;
+        }
+        self.busy = s.into();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                .unwrap_or_else(|_| Err("本次处理未能完成，原工程保持不变。".into()));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+    pub fn receive(&mut self) {
+        while let Ok(out) = self.rx.try_recv() {
+            self.busy.clear();
+            match out {
+                Err(e) => {
+                    self.err = e.1;
+                    self.next = None;
+                    self.message = "操作未完成".into();
+                }
+                Ok(Reply::Notice(msg)) => {
+                    self.message = msg;
+                }
+                Ok(Reply::Library(v, d)) => {
+                    self.lib = v;
+                    self.drafts = d;
+                    self.modal = Popup::Library
+                }
+                Ok(Reply::Opened(p, notes, draft)) => {
+                    let changed = draft && p.data.head["_draftUpdated"] != p.data.head["updatedAt"];
+                    self.reset(p, notes);
+                    self.dirty = changed;
+                    self.message = if changed {
+                        "已恢复工作草稿，请核对后正式保存"
+                    } else {
+                        "工程已打开"
+                    }
+                    .into();
+                }
+                Ok(Reply::Saved(v, formal, revision)) => {
+                    self.stamp = v;
+                    if formal && revision == self.revision {
+                        self.dirty = false;
+                        self.last_change = None
+                    }
+                    self.message = if formal {
+                        "已保存到工程库"
+                    } else {
+                        "工作草稿已自动保存"
+                    }
+                    .into();
+                    if formal
+                        && revision == self.revision
+                        && let Some(act) = self.next.take()
+                    {
+                        self.perform(act)
+                    }
+                }
+                Ok(Reply::Bill(v)) => {
+                    self.bill.load(v);
+                    self.modal = Popup::Bill
+                }
+                Ok(Reply::Model(v)) => {
+                    self.bill.model(v);
+                    self.modal = Popup::Bill;
+                }
+            }
+        }
+    }
+    pub fn reindex(&mut self) {
+        let mut groups = std::collections::BTreeSet::new();
+        for r in &self.plan.data.rows {
+            let k = s(&r["group"]);
+            if !k.is_empty() {
+                groups.insert(k);
+            }
+        }
+        self.groups = groups.into_iter().map(str::to_owned).collect();
+        if !self.groups.contains(&self.group) {
+            self.group.clear()
+        }
+        self.refilter();
+    }
+    pub fn refilter(&mut self) {
+        let find = self.filter.trim().to_lowercase();
+        self.rows.clear();
+        self.order.clear();
+        self.order.resize(self.plan.len(), usize::MAX);
+        for (i, t) in self.plan.data.rows.iter().enumerate() {
+            if self.critical && !self.plan.calc.times[i].critical() {
+                continue;
+            }
+            if !self.group.is_empty() && t["group"] != self.group {
+                continue;
+            }
+            if !find.is_empty()
+                && !["name", "wbs", "owner", "id", "group"]
+                    .iter()
+                    .any(|&k| s(&t[k]).to_lowercase().contains(&find))
+            {
+                continue;
+            }
+            self.order[i] = self.rows.len();
+            self.rows.push(i);
+        }
+    }
+    pub fn reset(&mut self, p: Arc<Plan>, notes: Vec<String>) {
+        self.plan = p;
+        self.stamp = json!({});
+        self.selected = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.style = Style::restore(&self.plan.data.head["desktopView"]);
+        self.revision += 1;
+        self.filter.clear();
+        self.critical = false;
+        self.group.clear();
+        self.reindex();
+        self.scroll = Some(0.);
+        self.dirty = false;
+        self.last_change = None;
+        self.curves = None;
+        self.graph_wait = false;
+        self.demo = false;
+        self.modal = if notes.is_empty() {
+            Popup::None
+        } else {
+            Popup::Info
+        };
+        self.notes = notes;
+    }
+    pub fn store(&mut self, formal: bool, copy: bool) {
+        let Some(db) = self.db.clone() else {
+            self.err = "工程库不可写，请使用导出工程 JSON 另存。".into();
+            return;
+        };
+        let p = self.plan.clone();
+        let meta = self.stamp.clone();
+        let version = self.revision;
+        let desktop = self.style.settings();
+        self.worker(
+            if formal {
+                "保存工程"
+            } else {
+                "自动保存"
+            },
+            move || {
+                let mut project = p.data.raw();
+                project["desktopView"] = desktop;
+                if copy {
+                    detach(&mut project)
+                } else if let Some(meta) = meta.as_object() {
+                    for (k, v) in meta {
+                        project[k] = v.clone()
+                    }
+                }
+                let mut arg = json!({});
+                arg["project"] = project;
+                let mut r = db.edit(if formal { "save" } else { "commit" }, arg)?;
+                let mut stamp = json!({});
+                for k in [
+                    "id",
+                    "workspaceKey",
+                    "_workspaceRevision",
+                    "updatedAt",
+                    "_draftUpdated",
+                ] {
+                    stamp[k] = r["project"][k].take()
+                }
+                Ok(Reply::Saved(stamp, formal, version))
+            },
+        )
+    }
+    pub fn library(&mut self) {
+        let Some(db) = self.db.clone() else {
+            self.err = "工程库正在使用或目录只读。".into();
+            return;
+        };
+        self.worker("读取工程库", move || {
+            Ok(Reply::Library(db.list(false)?, db.list(true)?))
+        })
+    }
+    pub fn request(&mut self, act: Action) {
+        if !self.busy.is_empty() {
+            self.err = "文件操作正在进行，请完成后再切换或退出。".into();
+            return;
+        }
+        if self.dirty
+            || matches!(self.modal, Popup::Editor | Popup::Settings | Popup::Records)
+                && matches!(act, Action::Exit)
+        {
+            self.previous_modal = self.modal;
+            self.pending = Some(act);
+            self.modal = Popup::Guard;
+        } else {
+            self.perform(act)
+        }
+    }
+    pub fn dismiss(&mut self) {
+        self.modal = if self.modal == Popup::Guard {
+            self.previous_modal
+        } else {
+            Popup::None
+        };
+        self.pending = None;
+        self.err.clear();
+    }
+    pub fn perform(&mut self, act: Action) {
+        self.modal = Popup::None;
+        self.err.clear();
+        match act {
+            Action::Exit => {
+                self.closing = true;
+                self.ctx.send_viewport_cmd(ViewportCommand::Close)
+            }
+            Action::New => {
+                self.setup = Setup::new(&self.plan, true);
+                self.modal = Popup::Settings
+            }
+            Action::Example => {
+                self.reset(example(), vec![]);
+                self.demo = true;
+                self.message = "已载入船闸示例".into()
+            }
+            Action::Bill => self.modal = Popup::Bill,
+            Action::UseBill(v) => match Plan::open(v, true) {
+                Ok((p, notes)) => {
+                    self.reset(p, notes);
+                    self.mark();
+                    self.message = "已根据复核清单生成计划".into();
+                    self.bill = Bill::default()
+                }
+                Err(e) => {
+                    self.modal = Popup::Bill;
+                    self.err = e.1
+                }
+            },
+            Action::Open(path) => {
+                let root = self.root.clone();
+                self.worker("读取并校验工程", move || {
+                    let (p, notes) = Plan::open(files::import(&root, &path)?, true)?;
+                    Ok(Reply::Opened(p, notes, false))
+                })
+            }
+            Action::Stored(k, draft) => {
+                if let Some(db) = self.db.clone() {
+                    self.worker("打开工程", move || {
+                        let raw = if draft {
+                            db.edit("open", json!({"workspaceKey":k}))?["project"].take()
+                        } else {
+                            let mut v = db.get(&k)?;
+                            v["workspaceKey"] = storage::new_key().into();
+                            v["_workspaceRevision"] = V::Null;
+                            v
+                        };
+                        let (p, notes) = Plan::open(raw, false)?;
+                        Ok(Reply::Opened(p, notes, draft))
+                    })
+                }
+            }
+        }
+    }
+    pub fn browse(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("导入工程副本")
+            .add_filter("工程文件", &["json", "mpp", "xml", "csv"])
+            .pick_file()
+        {
+            self.request(Action::Open(path))
+        }
+    }
+    pub fn mark(&mut self) {
+        self.dirty = true;
+        self.revision += 1;
+        self.last_change = Some(Instant::now());
+        self.ctx.request_repaint_after(Duration::from_secs(2))
+    }
+    pub fn apply(&mut self, state: State, index: Option<usize>) -> Result<()> {
+        let t = Instant::now();
+        let next = Plan::from(Arc::new(state), Some(&self.plan))?;
+        self.undo.push(self.plan.data.clone());
+        if self.undo.len() > 80 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        let reindex = next.len() != self.plan.len()
+            || !self.group.is_empty()
+            || !self.filter.is_empty()
+            || self.critical
+            || index.is_none_or(|i| {
+                i >= self.plan.len()
+                    || i >= next.len()
+                    || self.plan.row(i)["group"] != next.row(i)["group"]
+            });
+        self.plan = next;
+        self.selected = index;
+        self.curves = None;
+        self.graph_wait = false;
+        if reindex {
+            self.reindex()
+        }
+        self.mark();
+        self.modal = Popup::None;
+        self.message = format!("重排完成   {:.2} ms", t.elapsed().as_secs_f64() * 1000.);
+        Ok(())
+    }
+    pub fn undo(&mut self, redo: bool) {
+        let list = if redo { &mut self.redo } else { &mut self.undo };
+        if let Some(st) = list.pop() {
+            match Plan::from(st, Some(&self.plan)) {
+                Ok(p) => {
+                    if redo {
+                        self.undo.push(self.plan.data.clone())
+                    } else {
+                        self.redo.push(self.plan.data.clone())
+                    }
+                    self.plan = p;
+                    self.selected = self.selected.filter(|&i| i < self.plan.len());
+                    self.reindex();
+                    self.curves = None;
+                    self.graph_wait = false;
+                    self.message = if redo { "已重做" } else { "已撤销" }.into();
+                    self.mark()
+                }
+                Err(e) => self.err = e.1,
+            }
+        }
+    }
+    pub fn edit(&mut self, insert: bool) {
+        if !insert && self.selected.is_none() {
+            self.message = "请先在图表中选择一道工作".into();
+            return;
+        }
+        self.task = Task::new(&self.plan, self.selected, insert);
+        self.modal = Popup::Editor;
+    }
+    pub fn set_view(&mut self, view: View) {
+        if self.style.view != view {
+            self.style.view = view;
+            self.style.shift = 0.;
+            self.style.zoom = 1.;
+            self.curves = None;
+            self.scroll = Some(
+                self.selected
+                    .and_then(|i| self.order.get(i))
+                    .filter(|&&i| i != usize::MAX)
+                    .map_or(0., |j| (*j as f32 - 4.).max(0.) * self.style.height),
+            )
+        }
+    }
+    pub fn go(&mut self, j: usize) {
+        if let Some(&i) = self.rows.get(j) {
+            self.selected = Some(i);
+            self.scroll = Some(((j as f32 - 4.) * self.style.height).max(0.))
+        }
+    }
+    fn shortcuts(&mut self, c: &Context) {
+        if matches!(
+            self.busy.as_str(),
+            "打开工程" | "读取并校验工程" | "读取最近工程"
+        ) {
+            return;
+        }
+        if self.modal != Popup::None {
+            if c.input(|i| i.key_pressed(Key::Escape)) && self.busy.is_empty() {
+                self.dismiss()
+            }
+            return;
+        }
+        if let Some(f) = c.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
+            self.request(Action::Open(f));
+            return;
+        }
+        if c.wants_keyboard_input()
+            && !c.input(|i| {
+                i.modifiers.command
+                    && [Key::S, Key::N, Key::E, Key::O]
+                        .iter()
+                        .any(|k| i.key_pressed(*k))
+            })
+        {
+            return;
+        }
+        let key = |k| c.input(|i| i.key_pressed(k));
+        if c.input(|i| i.modifiers.command) {
+            if key(Key::S) {
+                self.store(true, c.input(|i| i.modifiers.shift))
+            } else if key(Key::O) {
+                self.browse()
+            } else if key(Key::N) {
+                self.request(Action::New)
+            } else if key(Key::E) || key(Key::P) {
+                self.modal = Popup::Export
+            } else if key(Key::Z) {
+                self.undo(c.input(|i| i.modifiers.shift))
+            } else if key(Key::Y) {
+                self.undo(true)
+            } else if key(Key::F) {
+                self.search_focus = true
+            }
+            return;
+        }
+        if key(Key::Insert) {
+            self.edit(true)
+        } else if key(Key::Enter) || key(Key::F2) {
+            self.edit(false)
+        } else if key(Key::Delete) && self.selected.is_some() {
+            self.modal = Popup::Delete
+        } else if key(Key::Escape) {
+            self.selected = None;
+            self.err.clear()
+        } else if key(Key::F1) {
+            self.modal = Popup::Help
+        } else if key(Key::ArrowDown) || key(Key::ArrowUp) || key(Key::End) || key(Key::Home) {
+            let curr = self.selected.map(|i| self.order[i]).unwrap_or(usize::MAX);
+            let j = if key(Key::End) {
+                self.rows.len().saturating_sub(1)
+            } else if key(Key::Home) || curr == usize::MAX {
+                0
+            } else if key(Key::ArrowDown) {
+                curr + 1
+            } else {
+                curr.saturating_sub(1)
+            };
+            self.go(j);
+        } else {
+            for (k, v) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
+                .into_iter()
+                .zip(VIEWS)
+            {
+                if key(k) {
+                    self.set_view(v)
+                }
+            }
+        }
+    }
+}
+impl eframe::App for App {
+    fn update(&mut self, c: &Context, _: &mut eframe::Frame) {
+        self.render_frame(c)
+    }
+}
+impl App {
+    fn render_frame(&mut self, c: &Context) {
+        let t = Instant::now();
+        self.receive();
+        if c.input(|i| i.viewport().close_requested()) && !self.closing {
+            c.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.request(Action::Exit);
+        }
+        if self.closing {
+            return;
+        }
+        if let Some(mut capture) = self.qa.take() {
+            let done = capture.tick(self, c);
+            self.qa = Some(capture);
+            if done {
+                return;
+            }
+        }
+        if c.input(|i| i.pointer.primary_pressed()) {
+            self.drag_origin = c.pointer_interact_pos();
+        }
+        self.shortcuts(c);
+        if self.busy.is_empty()
+            && self.modal == Popup::None
+            && self.db.is_some()
+            && let Some(t) = self.last_change
+        {
+            if t.elapsed() >= Duration::from_secs(2) {
+                self.last_change = None;
+                self.store(false, false)
+            } else {
+                c.request_repaint_after(Duration::from_secs(2).saturating_sub(t.elapsed()))
+            }
+        }
+        if self.modal == Popup::None
+            && matches!(
+                self.busy.as_str(),
+                "打开工程" | "读取并校验工程" | "读取最近工程"
+            )
+        {
+            egui::CentralPanel::default().show(c, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.spinner();
+                    ui.label(&self.busy);
+                });
+            });
+        } else {
+            self.workspace(c);
+        }
+        if let Err(e) = self.dialog(c) {
+            self.err = e.1
+        }
+        self.frame_ms = t.elapsed().as_secs_f64() * 1000.;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
+    fn frame(a: &mut App, events: Vec<Event>, mods: Modifiers) {
+        let ctx = a.ctx.clone();
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1460., 876.))),
+            events,
+            modifiers: mods,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |c| a.render_frame(c));
+    }
+    fn idle(a: &mut App) {
+        for _ in 0..180 {
+            frame(a, vec![], Modifiers::NONE);
+            if a.busy.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("等待任务超时")
+    }
+    fn pointer(a: &mut App, x: f32, y: f32, phase: Option<bool>) {
+        let p = pos2(x, y);
+        let mut events = vec![Event::PointerMoved(p)];
+        if let Some(pressed) = phase {
+            events.push(Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            })
+        }
+        frame(a, events, Modifiers::NONE);
+    }
+    fn key(a: &mut App, key: Key, ctrl: bool) {
+        let modifiers = Modifiers {
+            ctrl,
+            command: ctrl,
+            ..Default::default()
+        };
+        for pressed in [true, false] {
+            frame(
+                a,
+                vec![Event::Key {
+                    key,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                    physical_key: None,
+                }],
+                modifiers,
+            )
+        }
+    }
+    #[test]
+    fn controls_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = || {
+            let ctx = Context::default();
+            c_ui::configure(&ctx);
+            App::with_context(
+                ctx,
+                dir.path().into(),
+                dir.path().into(),
+                Instant::now(),
+                None,
+                None,
+                String::new(),
+            )
+        };
+        let mut a = make();
+        idle(&mut a);
+        idle(&mut a);
+        for click in [true, false] {
+            pointer(&mut a, 205., 169., Some(click))
+        }
+        assert_eq!(a.style.view, View::Net);
+        key(&mut a, Key::Num1, false);
+        assert_eq!(a.style.view, View::Bars);
+        for click in [true, false] {
+            pointer(&mut a, 153., 316., Some(click))
+        }
+        assert_eq!(a.selected, Some(0));
+        key(&mut a, Key::F2, false);
+        assert!(a.modal == Popup::Editor);
+        key(&mut a, Key::Escape, false);
+        assert!(a.modal == Popup::None);
+        idle(&mut a);
+        pointer(&mut a, 631., 316., Some(true));
+        pointer(&mut a, 659., 316., None);
+        pointer(&mut a, 659., 316., Some(false));
+        assert_eq!(a.plan.data.durations[0], 6);
+        key(&mut a, Key::Z, true);
+        assert_eq!(a.plan.data.durations[0], 4);
+        key(&mut a, Key::Y, true);
+        assert_eq!(a.plan.data.durations[0], 6);
+        key(&mut a, Key::S, true);
+        idle(&mut a);
+        assert!(!a.dirty, "{}", a.err);
+        assert!(a.stamp["id"].is_string());
+        key(&mut a, Key::Z, true);
+        a.last_change = Some(Instant::now() - Duration::from_secs(3));
+        idle(&mut a);
+        assert_eq!(a.plan.data.durations[0], 4);
+        assert!(a.dirty);
+        drop(a);
+        let mut a = make();
+        idle(&mut a);
+        assert!(a.dirty && a.plan.len() == 10, "{} {}", a.err, a.message);
+        assert_eq!(a.plan.data.durations[0], 4);
+        key(&mut a, Key::S, true);
+        idle(&mut a);
+        assert!(!a.dirty, "{}", a.err);
+        a.library();
+        idle(&mut a);
+        assert!(a.modal == Popup::Library);
+        assert_eq!(a.lib["projects"].as_array().unwrap().len(), 1);
+        key(&mut a, Key::Escape, false);
+        key(&mut a, Key::Insert, false);
+        assert!(a.modal == Popup::Editor && a.task.insert);
+    }
+}
