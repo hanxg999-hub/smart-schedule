@@ -64,7 +64,7 @@ if __name__=='__main__':
     licenses()
     shutil.copy2(ROOT/'使用说明.md',DIST/'使用说明.md')
     core=[DIST/'智能进度计划.exe',DIST/'使用说明.md']+files(DIST/'组件')+files(DIST/'开源许可')
-    src=[ROOT/n for n in ['Cargo.toml','Cargo.lock','build.rs','构建.ps1','使用说明.md','README.md','打包.py','.gitignore']]+files(ROOT/'src')+files(ROOT/'tests')+files(ROOT/'assets')
+    src=[ROOT/n for n in ['Cargo.toml','Cargo.lock','build.rs','构建.ps1','生成更新包.ps1','使用说明.md','README.md','打包.py','.gitignore']]+files(ROOT/'src')+files(ROOT/'tests')+files(ROOT/'assets')
     checks=[archive('便携版',DIST,BASE,core),archive('源码',ROOT,BASE+'_源码',src),archive('离线扩展',DIST,BASE,files(DIST/'离线扩展'))]
     (OUT/(BASE+'_封装校验.json')).write_text(json.dumps(checks,ensure_ascii=False,indent=2),'utf8')
 

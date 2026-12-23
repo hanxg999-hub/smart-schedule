@@ -1,6 +1,6 @@
 [package]
 name = "smart-schedule"
-version = "6.0.0"
+version = "6.3.0"
 edition = "2024"
 publish = false
 
@@ -30,6 +30,9 @@ rfd = { version = "0.15.4", default-features = false }
 svg2pdf = { version = "0.13", default-features = false, features = ["text"] }
 resvg = { version = "0.45", default-features = false, features = ["text"] }
 pdf-writer = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography"] }
 
 [profile.release]
 strip = true

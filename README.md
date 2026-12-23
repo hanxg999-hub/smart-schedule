@@ -1,20 +1,37 @@
-# 智能进度计划 6.0.0 桌面版源码
+# 智能进度计划 6.3.0 桌面版源码
 
 适用 Windows x64。日常操作、键盘命令、迁移与恢复见 [使用说明](使用说明.md)。主程序为 Rust GUI 子系统应用，窗口、对话框、绘图、交互和排程直接在本机执行。没有 HTTP 入口和前端打包步骤。MPP 桥接组件和可选离线扩展分别随便携包和扩展包提供。
 
-## 获取桌面版
+## 获取与更新
 
-在 [v6.0.0 发行页](https://github.com/hanxg999-hub/smart-schedule/releases/tag/v6.0.0) 下载 Windows x64 便携包，解压到可写目录，双击 **智能进度计划.exe**。首次使用可以直接编辑内置船闸示例。已有计划可从 JSON、CSV、Project XML 或 MPP 打开。需要扫描件识别或模型建议时，再把离线扩展包解压到同一父目录。
+在 [6.3.0 发行页](https://github.com/hanxg999-hub/smart-schedule/releases/tag/v6.3.0) 获取 Windows x64 便携版，解压到可写目录后打开 **智能进度计划.exe**。旧版可以继续独立使用。先用 JSON 交换工程并保留原件。可选 OCR 和模型功能沿用 [6.0 离线扩展](https://github.com/hanxg999-hub/smart-schedule/releases/download/v6.0.0/SmartSchedule-v6.0.0-offline.zip)，将其中的「离线扩展」放在新版 EXE 旁即可。
 
 | 视图 | 常用操作 |
 | --- | --- |
 | 施工横道图 | 拖动工作、调整工期、设定基准并筛选关键工作 |
 | 网络计划图 | 切换普通图和时标图，检查事件编号与总时差 |
-| 进度斜率图 | 按分区、班组或工序对比进度 |
+| 进度斜率图 | 自动生成主要工序，按数量或手动勾选增减，按分区、班组同图比较 |
 | 管理曲线 | 分析计划、基准与实际完成率 |
 | 月度计划表 | 按项目日历分解各月工作日 |
 
-工程保存在程序旁的「工程文件」目录。正式使用前请核对工作日历、工期和依赖关系。工程数据与本地验收记录不随仓库分发。
+右上角「设置」包含界面与常规、打印输出、软件更新。工程库、软件设置及实际工程资料不随仓库分发。更新功能仅访问公开的正式发布，无需用户令牌。启动检查默认关闭，安装需明确确认。
+
+## AI 生成进度计划
+
+在「AI 生成计划」输入工程名称、开工日期、目标工作日和施工范围。本机 Qwen 模型分解 3 至 20 项主要工序。软件按建议权重分配工作日，初排按顺序串联。可调整名称、工期、搭接关系，核对完工日和关键工作后另建工程。不具备离线扩展时可用「按行试排」。已有工期和工程量的原始清单优先通过「清单编排」导入核定。
+
+## 维护发布
+
+Windows 主程序从 6.3.0 开始使用签名升级包。修改 Cargo、Windows 资源及界面版本并完成验收后，用 v主版本.次版本.补丁号 标记正式版。发布 Windows x64 完整便携包 SmartSchedule-v版本号-windows-x64.zip 和 SHA256SUMS.txt。另将以下脚本生成的 SmartSchedule-update.json、SmartSchedule-v版本号-update.zip 放在同一个 GitHub 正式版本中。更新包仅替换程序，不更新组件和离线扩展。
+
+~~~powershell
+.\生成更新包.ps1 -Exe $releaseExe -OutputDirectory $newRelease
+cargo test --release --locked --bin smart-schedule update::tests::public_release -- --ignored --nocapture
+~~~
+
+脚本在发布专用 Windows 账户使用已有 CNG 密钥，仓库仅存对应公钥 src/release_key.txt。签名覆盖产品、架构、版本、字节数和 SHA-256。独立分支维护者必须自备密钥、更换公钥并把 src/update.rs 内 REPO 改为自己的仓库。私钥不随源码分发，丢失签名能力时需通过可信渠道另发完整便携包。正式包未附 Windows Authenticode 证书。
+
+更新默认从官方 GitHub Releases 读取签名清单与主程序升级包，失败时通过 gh-proxy.com、ghproxy.net 请求同一公开附件。国内优先会先走这两条备用线路，也可仅用 GitHub 或选择内网共享目录。各线路都验证签名、长度和 SHA-256。运行测试可设置 SMART_TEST_CHANNEL 为 mirror、secondary 或 folder，选择 folder 时另设 SMART_TEST_SHARE 为发布目录。设置 SMART_TEST_EXE 为正式 EXE 的路径可复核下载程序逐字节摘要。
 
 ## 编译
 
@@ -30,6 +47,8 @@
 
 ## 代码结构
 
+- src/ai.rs 和 src/离线扩展入口.py 负责本机工序分解、试排与审阅。src/picker.rs、preferences.rs 和 update.rs 负责工序选择、软件设置和签名更新。
+
 - src/main.rs、build.rs 负责程序入口、中文资源、图标和命令行。默认使用 egui、eframe 和 OpenGL。OpenGL 初始化返回错误且工程尚未开始加载时，再尝试 wgpu DirectX 12。可用 WGPU_BACKEND 指定 gl、dx12 或 vulkan。
 - src/editor.rs、workspace.rs、forms.rs 和 c_ui.rs 处理窗口、编辑、快捷键和异步任务。只在输入、定时保存、交互反馈或异步消息到达时请求重绘。
 - src/project.rs、cpm.rs、network.rs、curves.rs 和 plan.rs 负责兼容旧工程、关键路径、事件图与曲线。普通工期编辑复用拓扑，撤销快照共享未改动的行。网络收缩通过相邻边索引更新候选。
@@ -38,16 +57,23 @@
 
 ## 验证与封装
 
+6.3.0 的进度斜率图在 `desktopView.slopeCount` 保存 `"auto"`、`"all"` 或手动输入的正整数。旧工程的单组选择不再生效。界面和图纸共用同一份筛选结果，用户勾选项由 desktopView.slopePicked 按工作 ID 保存。纸面默认每幅 20 条，支持在设置中调整。工作日、排程关系、管理曲线和 Excel 全计划累计值不受工序数量影响。
+
+自动数量计算在 `src/charts.rs`，主要工序筛选在 `src/curves.rs`。常规测试包括分区和班组超过 8 组、关键工作和同名工作、数字键入与保存、重排和撤销、分幅图例完整性。窗口验收的 `window.json` 在斜率图条目中记录有效工作数、模式和曲线条数。
+
 常规回归使用上面的 -Check。另有以下独立检查，测试目录和导出文件均应使用新路径。
 
 ```powershell
 # 从源码目录执行。窗口验收含针对指定的 232 项样本和 59 项 MPP 样本的固定断言。
 python -X utf8 .\tests\桌面验收.py $exe $newDir $eastProject $mpp
+# 独立合成样本的斜率图窗口和导出复核
+python -X utf8 .\tests\斜率图验收.py $exe $newSlopeDir
 .\tests\窗口资源.ps1 -Exe $exe -LogDir $otherDir -Backends gl,dx12,vulkan
-# 与同级 5.0.0 源码比对，可通过 SMART_BENCH_PROJECT 额外指定本地工程 JSON
+# 与同级 5.0.0 源码比对，另可通过 SMART_BENCH_PROJECT 指定本地样本 JSON
 cargo test --release --locked --features compare --test benchmark -- --nocapture
 # 需要 SMART_TEST_ROOT 指向配有离线扩展的程序目录，SMART_TEST_SCAN 指向合成扫描件
 cargo test --release --locked --bin smart-schedule plugins::local_tests -- --ignored --nocapture
+cargo test --release --locked --bin smart-schedule ai::tests::offline_ai_plan -- --ignored --nocapture
 ```
 
 桌面验收使用 Python 3.11+、psutil、PyMuPDF、Pillow 和 openpyxl。测试读取指定原件，另存独立工程、截图和结果。源码包不含实际工程、旧版源码、扩展二进制、模型和构建缓存。基准的 compare 功能仅在原工作区启用。常规编译不依赖上述工程样本。
