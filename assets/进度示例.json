@@ -1,0 +1,215 @@
+{
+  "version": 2,
+  "name": "船闸主体施工 · 示例工程",
+  "start": "2026-10-12",
+  "calendar": {
+    "weekends": false,
+    "holidays": []
+  },
+  "tasks": [
+    {
+      "id": "1",
+      "wbs": "1",
+      "name": "施工准备与测量放样",
+      "duration": 4,
+      "predecessors": [],
+      "progress": 100,
+      "owner": "项目部",
+      "constraintStart": "",
+      "baseline": {
+        "start": "2026-10-12",
+        "finish": "2026-10-15"
+      }
+    },
+    {
+      "id": "2",
+      "wbs": "2",
+      "name": "围堰填筑与基坑排水",
+      "duration": 7,
+      "predecessors": [
+        {
+          "id": "1",
+          "type": "FS",
+          "lag": 0
+        }
+      ],
+      "progress": 100,
+      "owner": "水工班组",
+      "constraintStart": "",
+      "baseline": {
+        "start": "2026-10-16",
+        "finish": "2026-10-22"
+      }
+    },
+    {
+      "id": "3",
+      "wbs": "3",
+      "name": "基坑开挖及支护",
+      "duration": 10,
+      "predecessors": [
+        {
+          "id": "2",
+          "type": "FS",
+          "lag": 0
+        }
+      ],
+      "progress": 65,
+      "owner": "土方班组",
+      "constraintStart": "",
+      "baseline": {
+        "start": "2026-10-23",
+        "finish": "2026-11-01"
+      }
+    },
+    {
+      "id": "4",
+      "wbs": "4",
+      "name": "钢筋加工与材料进场",
+      "duration": 9,
+      "predecessors": [
+        {
+          "id": "1",
+          "type": "FS",
+          "lag": 0
+        }
+      ],
+      "progress": 80,
+      "owner": "钢筋班组",
+      "constraintStart": "",
+      "baseline": {
+        "start": "2026-10-16",
+        "finish": "2026-10-24"
+      }
+    },
+    {
+      "id": "5",
+      "wbs": "5",
+      "name": "垫层与基础处理",
+      "duration": 5,
+      "predecessors": [
+        {
+          "id": "3",
+          "type": "FS",
+          "lag": 0
+        }
+      ],
+      "progress": 0,
+      "owner": "基础班组",
+      "constraintStart": "",
+      "baseline": {
+        "start": "2026-11-02",
+        "finish": "2026-11-06"
+      }
+    },
+    {
+      "id": "6",
+      "wbs": "6",
+      "name": "闸室底板施工",
+      "duration": 12,
+      "predecessors": [
+        {
+          "id": "4",
+          "type": "FS",
+          "lag": 0
+        },
+        {
+          "id": "5",
+          "type": "FS",
+          "lag": 0
+        }
+      ],
+      "progress": 0,
+      "owner": "结构一组",
+      "constraintStart": "",
+      "baseline": {
+        "start": "2026-11-07",
+        "finish": "2026-11-18"
+      }
+    },
+    {
+      "id": "7",
+      "wbs": "7",
+      "name": "闸墙及廊道施工",
+      "duration": 18,
+      "predecessors": [
+        {
+          "id": "6",
+          "type": "FS",
+          "lag": 0
+        }
+      ],
+      "progress": 0,
+      "owner": "结构二组",
+      "constraintStart": "",
+      "baseline": {
+        "start": "2026-11-19",
+        "finish": "2026-12-06"
+      }
+    },
+    {
+      "id": "8",
+      "wbs": "8",
+      "name": "闸门安装与调试",
+      "duration": 10,
+      "predecessors": [
+        {
+          "id": "7",
+          "type": "FS",
+          "lag": 0
+        }
+      ],
+      "progress": 0,
+      "owner": "机电班组",
+      "constraintStart": "",
+      "baseline": {
+        "start": "2026-12-07",
+        "finish": "2026-12-16"
+      }
+    },
+    {
+      "id": "9",
+      "wbs": "9",
+      "name": "引航道衔接与附属工程",
+      "duration": 14,
+      "predecessors": [
+        {
+          "id": "6",
+          "type": "FS",
+          "lag": 0
+        }
+      ],
+      "progress": 0,
+      "owner": "水工班组",
+      "constraintStart": "",
+      "baseline": {
+        "start": "2026-11-19",
+        "finish": "2026-12-02"
+      }
+    },
+    {
+      "id": "10",
+      "wbs": "10",
+      "name": "联合验收",
+      "duration": 0,
+      "predecessors": [
+        {
+          "id": "8",
+          "type": "FS",
+          "lag": 0
+        },
+        {
+          "id": "9",
+          "type": "FS",
+          "lag": 0
+        }
+      ],
+      "progress": 0,
+      "owner": "项目部",
+      "constraintStart": "",
+      "baseline": {
+        "start": "2026-12-17",
+        "finish": "2026-12-17"
+      }
+    }
+  ]
+}
