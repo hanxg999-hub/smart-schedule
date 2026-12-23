@@ -1,0 +1,51 @@
+[package]
+name = "smart-schedule"
+version = "6.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "lantu"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+chrono = { version = "0.4", features = ["clock"] }
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+
+rust_xlsxwriter = "0.90"
+roxmltree = "0.21"
+regex = "1"
+lopdf = { version = "0.38", default-features = false }
+calamine = "0.31"
+csv = "1"
+encoding_rs = "0.8"
+base64 = "0.22"
+sha2 = "0.10"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
+eframe = { version = "0.32.3", default-features = false, features = ["wgpu","glow","default_fonts"] }
+wgpu = { version = "25", default-features = false, features = ["dx12","vulkan","wgsl"] }
+rfd = { version = "0.15.4", default-features = false }
+svg2pdf = { version = "0.13", default-features = false, features = ["text"] }
+resvg = { version = "0.45", default-features = false, features = ["text"] }
+pdf-writer = "0.12"
+
+[profile.release]
+strip = true
+opt-level = 3
+
+
+
+[features]
+compare = []
+
+
+[profile.distribution]
+inherits = "release"
+lto = "thin"
+codegen-units = 8
+incremental = false
+
+
+
