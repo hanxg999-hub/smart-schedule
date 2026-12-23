@@ -166,7 +166,7 @@ pub fn export(p: &Plan, style: &Style, path: &Path, fmt: &str) -> Result<String>
         "xml" | "csv" => exchange::export(p.data.raw(), fmt == "xml")?,
         "xlsx" => {
             let mut data = p.scheduled(false);
-            let model = p.curve(false, &style.basis, &style.group, "", false);
+            let model = p.curve(false, &style.basis, &style.group, None, None, false);
             if let Some(err) = model["issues"][0].as_str()
                 && p.calc.duration > 0
             {
@@ -188,12 +188,15 @@ pub fn export(p: &Plan, style: &Style, path: &Path, fmt: &str) -> Result<String>
                     if fmt == "svg" {
                         return Ok(svg.into_bytes());
                     }
-                    let mut image = tiny_skia::Pixmap::new(3840, (H * 3840. / W).ceil() as u32)
-                        .ok_or("图片分配失败")?;
                     let tree = usvg::Tree::from_str(&svg, &opt).map_err(|_| "无法生成矢量底图")?;
+                    let width = style.print.pixels;
+                    let scale = width as f32 / tree.size().width();
+                    let mut image =
+                        tiny_skia::Pixmap::new(width, (tree.size().height() * scale).ceil() as u32)
+                            .ok_or("图片分配失败")?;
                     resvg::render(
                         &tree,
-                        tiny_skia::Transform::from_scale(3840. / W, 3840. / W),
+                        tiny_skia::Transform::from_scale(scale, scale),
                         &mut image.as_mut(),
                     );
                     image.encode_png().map_err(|_| "PNG 编码失败".into())
@@ -248,7 +251,6 @@ fn options() -> usvg::Options<'static> {
 }
 const W: f32 = 1480.;
 const H: f32 = W * 297. / 420.;
-const N: usize = 23;
 struct Paper<'a> {
     p: &'a Plan,
     style: Style,
@@ -261,7 +263,7 @@ struct Paper<'a> {
 impl<'a> Paper<'a> {
     fn new(p: &'a Plan, style: &Style) -> Result<Self> {
         let mut st = style.clone();
-        st.height = 36.;
+        st.height = 828. / st.print.rows as f32;
         st.zoom = 1.;
         st.shift = 0.;
         let chart = st.view.chart().then(|| Curves::new(p, &st));
@@ -294,16 +296,20 @@ impl<'a> Paper<'a> {
         Ok(paper)
     }
     fn count(&self) -> usize {
-        if self.chart.is_some() {
-            1
+        if let Some(chart) = &self.chart {
+            chart.pages()
         } else {
-            self.rows.len().div_ceil(N).max(1) * self.cols + self.appendix
+            self.rows.len().div_ceil(self.style.print.rows).max(1) * self.cols + self.appendix
         }
     }
     fn page(&self, i: usize) -> Result<String> {
         let p = self.p;
+        let print = &self.style.print;
+        let (mm_w, mm_h) = print.mm();
+        let k = 1. - 2. * print.padding as f32 / mm_h;
+        let (dx, dy) = ((1. - k) * W / 2., (1. - k) * H / 2.);
         let mut svg = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='{W}' height='{H}' viewBox='0 0 {W} {H}' font-family='{}, sans-serif'><rect width='{W}' height='{H}' fill='white'/><g transform='translate(34 0)'>",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{mm_w}mm' height='{mm_h}mm' viewBox='0 0 {W} {H}' font-family='{}, sans-serif'><rect width='{W}' height='{H}' fill='white'/><g transform='translate({dx} {dy}) scale({k}) translate(34 0)'>",
             FONT.1
         );
         let w = W - 68.;
@@ -348,11 +354,34 @@ impl<'a> Paper<'a> {
             MUTED,
             &format!("第 {} 页   /   共 {} 页", i + 1, self.count()),
         );
+        if let Some(chart) = self.chart.as_ref().filter(|c| c.slope) {
+            let mode = match self.style.group.as_str() {
+                "owner" => "按班组",
+                "group" => "按分区",
+                _ if self.style.picked.is_some() => "按工序（手动勾选）",
+                _ => match self.style.slope_count {
+                    SlopeCount::Auto => "按工序（自动生成）",
+                    SlopeCount::Manual(_) => "按工序（手动输入数量）",
+                    SlopeCount::All => "全部工序",
+                },
+            };
+            let n = chart.paths.len();
+            let first = i * chart.per_page;
+            let last = (first + chart.per_page).min(n);
+            c.label(
+                w - 210.,
+                78.,
+                14.,
+                1,
+                TEAL,
+                &format!("{mode}    /    第 {} 至 {last} 条，共 {n} 条", first + 1),
+            );
+        }
         c.line(0., 95., w, 95., 1.5, TEAL);
         svg.push_str("<g transform='translate(0 106)'>");
         let mut c = Ink::Svg(&mut svg);
         if let Some(chart) = &self.chart {
-            chart.draw(&mut c, w, 860.)
+            chart.draw(&mut c, w, 860., Some(i), None)
         } else if i >= main {
             let g = self.net.unwrap();
             for (j, (a, b, crit, label)) in
@@ -390,8 +419,8 @@ impl<'a> Paper<'a> {
                 print: true,
             };
             chart.header(&mut c);
-            let first = i / self.cols * N;
-            chart.body(&mut c, first..(first + N).min(p.len()), HEADER);
+            let first = i / self.cols * print.rows;
+            chart.body(&mut c, first..(first + print.rows).min(p.len()), HEADER);
         }
         svg.push_str("</g>");
         let mut c = Ink::Svg(&mut svg);
@@ -406,10 +435,22 @@ impl<'a> Paper<'a> {
             View::Table => {
                 "各期数值为当月占用工作日。菱形标识里程碑，红色为关键工作。日期采用年/月/日。"
             }
-            _ => "工作按占用日均匀分摊，里程碑不计入加权。实际进度取人工录入值。",
+            View::Slope => {
+                "各曲线按所列工序或分组分别计算，工作按占用日均匀分摊，里程碑不计入加权。"
+            }
+            View::Curve => "工作按占用日均匀分摊，里程碑不计入加权。实际进度取人工录入值。",
         };
-        c.label(0., H - 28., 13.5, -1, MUTED, note);
-        c.label(w, H - 28., 13., 1, TEAL, "智能进度计划    /    A3");
+        if print.notes {
+            c.label(0., H - 28., 13.5, -1, MUTED, note);
+        }
+        c.label(
+            w,
+            H - 28.,
+            13.,
+            1,
+            TEAL,
+            &format!("智能进度计划    /    {}", print.paper),
+        );
         svg.push_str("</g></svg>");
         Ok(svg)
     }
@@ -432,7 +473,8 @@ impl<'a> Paper<'a> {
             let mut refs = HashMap::new();
             let chunk = chunk.renumber(|old| *refs.entry(old).or_insert_with(|| alloc.bump()));
             let content = alloc.bump();
-            let (w, h) = (420. * 72. / 25.4, 297. * 72. / 25.4);
+            let (mm_w, mm_h) = self.style.print.mm();
+            let (w, h) = (mm_w * 72. / 25.4, mm_h * 72. / 25.4);
             let mut page = pdf.page(id);
             page.media_box(Rect::new(0., 0., w, h))
                 .parent(pages)
@@ -446,5 +488,105 @@ impl<'a> Paper<'a> {
             pdf.extend(&chunk);
         }
         Ok(pdf.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn custom_print_and_manual_selection() {
+        let p = example();
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = Style {
+            view: View::Slope,
+            ..Default::default()
+        };
+        st.set_picked(
+            ["8", "1", "3", "4", "5", "10", "missing"]
+                .map(String::from)
+                .into_iter()
+                .collect(),
+        );
+        st.print.paper = "A4".into();
+        st.print.lines = 3;
+        st.print.padding = 10;
+        st.print.notes = false;
+        st.print.pixels = 1920;
+        let paper = Paper::new(&p, &st).unwrap();
+        assert_eq!(paper.count(), 2);
+        let a = paper.page(0).unwrap();
+        let b = paper.page(1).unwrap();
+        assert!(
+            a.contains("施工准备与测量放样")
+                && a.contains("钢筋加工与材料进场")
+                && b.contains("闸门安装与调试")
+        );
+        assert!(!a.contains("围堰填筑") && !b.contains("联合验收") && !a.contains("按占用日"));
+        assert!(a.contains("297mm") && a.contains("210mm") && a.contains("手动勾选"));
+        let pdf = lopdf::Document::load_mem(&paper.pdf().unwrap()).unwrap();
+        assert_eq!(pdf.get_pages().len(), 2);
+        for id in pdf.get_pages().values() {
+            let rect = pdf
+                .get_object(*id)
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"MediaBox")
+                .unwrap()
+                .as_array()
+                .unwrap();
+            assert!((rect[2].as_float().unwrap() - 297. * 72. / 25.4).abs() < 0.1);
+        }
+        export(&p, &st, &dir.path().join("图.png"), "png").unwrap();
+        let image = tiny_skia::Pixmap::load_png(dir.path().join("图_png/002.png")).unwrap();
+        assert_eq!(image.width(), 1920);
+        st.view = View::Curve;
+        assert_eq!(Paper::new(&p, &st).unwrap().count(), 1);
+    }
+    #[test]
+    fn slope_pages_include_every_selected_work_once() {
+        let tasks: Vec<_> = (1..=46).map(|i| json!({
+            "id":i.to_string(), "name":format!("工序第{i}项"), "duration":i, "predecessors":[]
+        })).collect();
+        let p = Plan::open(
+            json!({"version":2,"name":"分幅检查","start":"2026-10-01","tasks":tasks}),
+            true,
+        )
+        .unwrap()
+        .0;
+        for (mode, expected) in [
+            (SlopeCount::Auto, 12_usize),
+            (SlopeCount::Manual(20), 20),
+            (SlopeCount::Manual(21), 21),
+            (SlopeCount::All, 46),
+        ] {
+            let style = Style {
+                view: View::Slope,
+                slope_count: mode,
+                ..Style::default()
+            };
+            let paper = Paper::new(&p, &style).unwrap();
+            assert_eq!(paper.count(), expected.div_ceil(SLOPES_PER_PAGE));
+            let mut seen = String::new();
+            for j in 0..paper.count() {
+                let svg = paper.page(j).unwrap();
+                roxmltree::Document::parse(&svg).unwrap();
+                assert_eq!(
+                    svg.matches("工序第").count(),
+                    (expected - j * SLOPES_PER_PAGE).min(SLOPES_PER_PAGE)
+                );
+                seen.push_str(&svg);
+            }
+            for i in 1..=46 {
+                assert_eq!(
+                    seen.matches(&format!("工序第{i}项")).count(),
+                    usize::from(i > 46 - expected)
+                );
+            }
+        }
+        assert_eq!(SlopeCount::Auto.resolve(9), 9);
+        assert_eq!(SlopeCount::Auto.resolve(232), 16);
+        assert_eq!(SlopeCount::Manual(3).resolve(0), 0);
     }
 }

@@ -1,7 +1,7 @@
 //! 桌面主窗口。表头与时间轴固定，滚动区只绘制可见行。
 use crate::{
     c_ui::*,
-    charts::{self, BASES, Curves, GROUPS, HEADER, VIEWS, View},
+    charts::{self, BASES, Curves, GROUPS, HEADER, SlopeCount, VIEWS, View},
     editor::*,
     forms::Setup,
     ink::*,
@@ -31,7 +31,7 @@ impl App {
                             .color(WHITE),
                     );
                     ui.add_space(8.);
-                    line(ui, "6.0", 13., rgb(0x8ed0d2));
+                    line(ui, "6.3", 13., rgb(0x8ed0d2));
                     ui.add_space(13.);
                     let sep = ui.cursor().min.x;
                     ui.painter()
@@ -49,6 +49,10 @@ impl App {
                     if dark(ui, "清单编排", NAVY) {
                         self.perform(Action::Bill)
                     }
+                    if dark(ui, "AI 生成计划", rgb(0x165a71)) {
+                        self.err.clear();
+                        self.modal = Popup::Ai;
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if dark(ui, "导出成果", TEAL) {
                             self.modal = Popup::Export
@@ -58,6 +62,19 @@ impl App {
                         }
                         if dark(ui, "帮助", NAVY) {
                             self.modal = Popup::Help
+                        }
+                        if dark(
+                            ui,
+                            if self.updates.available() {
+                                "设置 · 新版"
+                            } else {
+                                "设置"
+                            },
+                            NAVY,
+                        ) {
+                            self.prefs.edit = self.prefs.current.clone();
+                            self.prefs.tab = if self.updates.available() { 2 } else { 0 };
+                            self.modal = Popup::Preferences;
                         }
                         if ui.available_width() > 150. {
                             line(
@@ -106,7 +123,9 @@ impl App {
                     .inner_margin(Margin::symmetric(16, 10)),
             )
             .show(c, |ui| {
-                self.overview(ui);
+                if self.prefs.current.overview {
+                    self.overview(ui);
+                }
                 EFrame::new()
                     .fill(WHITE)
                     .corner_radius(8)
@@ -280,47 +299,51 @@ impl App {
                 if self.style.view.chart() {
                     let mut changed = choice(ui, "basis", &mut self.style.basis, &BASES, 111.);
                     if self.style.view == View::Slope {
-                        if choice(ui, "grouping", &mut self.style.group, &GROUPS, 100.) {
-                            changed = true;
-                            self.style.scope.clear()
-                        }
-                        let groups = self
-                            .curves
-                            .as_ref()
-                            .and_then(|c| c.model["groups"].as_array());
-                        let scope = &mut self.style.scope;
-                        let label = groups
-                            .and_then(|g| g.iter().find(|x| x["key"] == *scope))
-                            .map_or("分组比较", |x| s(&x["name"]));
-                        ComboBox::from_id_salt("scope")
-                            .selected_text(fit(label, 170., 14.).as_ref())
-                            .width(202.)
-                            .show_ui(ui, |ui| {
-                                if let Some(g) = groups {
-                                    if g.len() <= 8 {
-                                        changed |= ui
-                                            .selectable_value(scope, String::new(), "全部分组")
-                                            .changed()
-                                    }
-                                    ScrollArea::vertical().id_salt("scopeList").show_rows(
-                                        ui,
-                                        28.,
-                                        g.len(),
-                                        |ui, range| {
-                                            for i in range {
-                                                changed |= ui
-                                                    .selectable_value(
-                                                        scope,
-                                                        text(&g[i]["key"]),
-                                                        s(&g[i]["name"]),
-                                                    )
-                                                    .changed()
-                                            }
-                                        },
-                                    );
+                        changed |= choice(ui, "grouping", &mut self.style.group, &GROUPS, 100.);
+                        if self.style.group == "task" {
+                            let was_custom = self.style.picked.is_some();
+                            if slope_controls(ui, &mut self.style, &self.plan) {
+                                changed = true;
+                                self.picker.invalidate();
+                                if was_custom {
+                                    self.mark();
                                 }
+                            }
+                            if ui
+                                .add(
+                                    Button::new(if self.picker.open {
+                                        "完成勾选"
+                                    } else {
+                                        "勾选工序"
+                                    })
+                                    .selected(self.picker.open),
+                                )
+                                .clicked()
+                            {
+                                self.picker.open = !self.picker.open;
+                                self.picker.invalidate();
+                            }
+                        } else if !changed
+                            && let Some(data) = &self.curves
+                            && !data.paths.is_empty()
+                        {
+                            line(ui, &format!("全部 {} 组", data.paths.len()), 13., MUTED);
+                        }
+                        if wide && ui.available_width() > 320. {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(16.);
+                                line(
+                                    ui,
+                                    if self.picker.open {
+                                        "勾选后实时更新，点击自动生成可重新选取"
+                                    } else {
+                                        "悬停清单突出曲线，移入图中可查完成率"
+                                    },
+                                    12.5,
+                                    MUTED,
+                                );
                             });
-                        line(ui, "超过 8 组时按单组查看", 12.5, MUTED);
+                        }
                     } else {
                         changed |= ui.checkbox(&mut self.style.baseline, "基准").changed();
                         changed |= ui.checkbox(&mut self.style.actual, "实际").changed();
@@ -461,34 +484,33 @@ impl App {
         let data = self
             .curves
             .get_or_insert_with(|| Curves::new(&self.plan, &self.style));
-        if self.style.view == View::Slope
-            && self.style.scope.is_empty()
-            && let Some(scope) = data.model["scope"].as_str()
-        {
-            self.style.scope = scope.into()
-        }
         let size = ui.available_size();
         let (r, res) = ui.allocate_exact_size(size, Sense::hover());
+        if data.slope && self.style.group == "task" && self.picker.open {
+            if let Some(chosen) =
+                self.picker
+                    .draw(ui, r, &self.plan, &self.style, data, self.revision)
+            {
+                self.style.set_picked(chosen);
+                self.curves = None;
+                self.picker.invalidate();
+                self.mark();
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        if data.slope && !data.paths.is_empty() {
+            slope_view(ui, r, data, &self.style.group, self.plan.active_tasks);
+            return;
+        }
         let mut ink = Ink::Screen(ui.painter_at(r), r.min);
-        data.draw(&mut ink, r.width(), r.height());
+        data.draw(&mut ink, r.width(), r.height(), None, None);
         if let Some(m) = res.hover_pos() {
             let ratio = ((m.x - r.left() - 70.) / (r.width() - 120.)).clamp(0., 1.);
             let d = ratio * self.plan.calc.duration as f32;
             let mut hover = format!("工作日 {:.1}", d);
             for line in data.model["series"].as_array().into_iter().flatten() {
-                if let Some(a) = line["points"].as_array() {
-                    let k = a.partition_point(|v| value(&v["day"]) as f32 <= d);
-                    if k == 0 {
-                        continue;
-                    }
-                    let q = &a[k - 1];
-                    let b = a.get(k).unwrap_or(q);
-                    let f = (d - value(&q["day"]) as f32)
-                        / (value(&b["day"]) - value(&q["day"])).max(1) as f32;
-                    let pct = q["percent"].as_f64().unwrap_or(0.) * (1. - f as f64)
-                        + b["percent"].as_f64().unwrap_or(0.) * f as f64;
-                    hover += &format!("\n{}    {pct:.1}%", s(&line["name"]));
-                }
+                hover += &format!("\n{}    {:.1}%", s(&line["name"]), progress_at(line, d));
             }
             res.on_hover_text(hover);
         }
@@ -829,6 +851,212 @@ impl App {
                 line(ui, "━ 基准计划", 12.5, MUTED)
             }
         });
+    }
+}
+
+fn slope_controls(ui: &mut Ui, style: &mut charts::Style, plan: &Plan) -> bool {
+    let total = plan.active_tasks;
+    let count = style.picked.as_ref().map(|set| {
+        set.iter()
+            .filter(|id| {
+                plan.ids
+                    .get(*id)
+                    .is_some_and(|&i| plan.data.durations[i] > 0)
+            })
+            .count()
+    });
+    let mode = &mut style.slope_count;
+    let old = *mode;
+    let mut reset = false;
+    ui.add_space(6.);
+    line(ui, "工序数量", 14., INK);
+    ui.add_enabled_ui(total > 0, |ui| {
+        if ui
+            .selectable_label(count.is_none() && *mode == SlopeCount::Auto, "自动生成")
+            .on_hover_text("按关键性、工期和分区重新生成主要工序，替换手动勾选。")
+            .clicked()
+        {
+            *mode = SlopeCount::Auto;
+            reset = true;
+        }
+        let manual = ui.selectable_label(
+            count.is_none() && matches!(mode, SlopeCount::Manual(_)),
+            "手动输入",
+        );
+        let mut n = count.unwrap_or_else(|| mode.resolve(total));
+        let number = ui
+            .scope(|ui| {
+                ui.spacing_mut().interact_size.x = 68.;
+                ui.style_mut().explanation_tooltips = false;
+                // 手动输入按钮与直接单击数字框一样，首次输入应替换旧值。
+                if manual.clicked() {
+                    let id = ui.next_auto_id();
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+                let minimum = usize::from(n > 0);
+                ui.add(
+                    DragValue::new(&mut n)
+                        .range(minimum..=total)
+                        .speed(0.2)
+                        .custom_parser(|s| s.trim().parse::<usize>().ok().map(|n| n as f64)),
+                )
+            })
+            .inner
+            .on_hover_text(format!(
+                "单击输入 1 至 {total} 的整数，或左右拖动。仅调整图上工序数量。"
+            ));
+        if total > 0 && (manual.clicked() || number.clicked() || number.changed()) {
+            *mode = SlopeCount::Manual(n.max(1));
+            reset = true;
+        }
+        if ui
+            .selectable_label(count.is_none() && *mode == SlopeCount::All, "全部工序")
+            .clicked()
+        {
+            *mode = SlopeCount::All;
+            reset = true;
+        }
+    });
+    if reset {
+        style.picked = None;
+    }
+    let label = if !reset && let Some(n) = count {
+        format!("勾选 {n} / {total} 项")
+    } else {
+        format!("已列 {} / {total} 项", mode.resolve(total))
+    };
+    line(ui, &label, 13., MUTED);
+    old != *mode || (reset && count.is_some())
+}
+
+fn progress_at(line: &crate::V, d: f32) -> f64 {
+    let points = line["points"].as_array().unwrap();
+    let k = points.partition_point(|v| value(&v["day"]) as f32 <= d);
+    if k == 0 {
+        return 0.;
+    }
+    let a = &points[k - 1];
+    let b = points.get(k).unwrap_or(a);
+    let f =
+        (d as f64 - value(&a["day"]) as f64) / (value(&b["day"]) - value(&a["day"])).max(1) as f64;
+    a["percent"].as_f64().unwrap_or(0.) * (1. - f) + b["percent"].as_f64().unwrap_or(0.) * f
+}
+
+fn slope_view(ui: &mut Ui, rect: Rect, data: &Curves, group: &str, total: usize) {
+    let series = data.model["series"].as_array().unwrap();
+    let width = (rect.width() * 0.28).clamp(263., 375.);
+    let mut plot = rect;
+    plot.min.x += width;
+    let mut list = rect;
+    list.max.x = plot.min.x;
+    let grid = Rect::from_min_max(plot.min + vec2(70., 18.), plot.max - vec2(50., 74.));
+    let cursor = ui
+        .ctx()
+        .pointer_hover_pos()
+        .filter(|m| grid.contains(*m) && ui.rect_contains_pointer(grid));
+    let day =
+        cursor.map(|m| (m.x - grid.left()) / grid.width() * value(&data.model["horizon"]) as f32);
+    let title = match group {
+        "group" => "分区",
+        "owner" => "班组",
+        _ if series.len() == total => "全部工序",
+        _ => "主要工序",
+    };
+    let right = day.map_or_else(
+        || {
+            if group == "task" {
+                "工期"
+            } else {
+                "工序数"
+            }
+            .to_string()
+        },
+        |d| format!("工作日 {d:.1}"),
+    );
+    let header = Rect::from_min_size(list.min, vec2(width, 32.));
+    let p = ui.painter();
+    p.rect_filled(header, 3., PAPER);
+    p.text(
+        header.left_center() + vec2(15., 0.),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(14.),
+        NAVY,
+    );
+    p.text(
+        header.right_center() - vec2(18., 0.),
+        Align2::RIGHT_CENTER,
+        right,
+        FontId::proportional(12.5),
+        TEAL,
+    );
+    p.vline(list.right(), list.y_range(), Stroke::new(1_f32, LINE));
+    list.min.y = header.bottom();
+    let mut pane = ui.new_child(
+        UiBuilder::new()
+            .max_rect(list)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    pane.set_clip_rect(list.intersect(ui.clip_rect()));
+    let mut highlight = None;
+    ScrollArea::vertical()
+        .id_salt(("slope-list", group, series.len()))
+        .auto_shrink([false, false])
+        .show_rows(&mut pane, 32., series.len(), |ui, range| {
+            for i in range {
+                let row = &series[i];
+                let name = s(&row["name"]);
+                let critical = row["critical"] == true;
+                let (r, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::hover());
+                let hovered = response.hovered();
+                let p = ui.painter();
+                if hovered {
+                    highlight = Some(i);
+                    p.rect_filled(r, 3., SELECT);
+                }
+                let y = r.center().y;
+                p.hline(
+                    (r.left() + 14.)..=(r.left() + 32.),
+                    y,
+                    Stroke::new(3_f32, curve_color(i)),
+                );
+                let amount = if let Some(d) = day {
+                    format!("{:.1}%", progress_at(row, d))
+                } else if group == "task" {
+                    format!("{} 天", value(&row["duration"]))
+                } else {
+                    format!("{} 项", value(&row["taskCount"]))
+                };
+                let label = fit(name, r.width() - 120., 13.5);
+                p.text(
+                    pos2(r.left() + 40., y),
+                    Align2::LEFT_CENTER,
+                    label.as_ref(),
+                    FontId::proportional(13.5),
+                    if critical { RED } else { INK },
+                );
+                p.text(
+                    pos2(r.right() - 18., y),
+                    Align2::RIGHT_CENTER,
+                    amount,
+                    FontId::proportional(12.5),
+                    if day.is_some() { TEAL } else { MUTED },
+                );
+                if hovered {
+                    response.on_hover_text(if critical {
+                        format!("{name}   ·   关键工作")
+                    } else {
+                        name.to_owned()
+                    });
+                }
+            }
+        });
+    let mut ink = Ink::Screen(ui.painter_at(plot), plot.min);
+    data.draw(&mut ink, plot.width(), plot.height(), None, highlight);
+    if let Some(m) = cursor {
+        let x = m.x - plot.left();
+        ink.dash(x, 18., x, plot.height() - 74., 1., MUTED);
     }
 }
 

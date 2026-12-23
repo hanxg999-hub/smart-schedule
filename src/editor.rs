@@ -18,11 +18,13 @@ pub enum Popup {
     None,
     Editor,
     Settings,
+    Preferences,
     Library,
     Delete,
     Export,
     Guard,
     Bill,
+    Ai,
     Info,
     Records,
     Baseline,
@@ -37,6 +39,7 @@ pub enum Action {
     Stored(String, bool),
     Bill,
     UseBill(V),
+    UseAi(V),
 }
 pub enum Reply {
     Opened(Arc<Plan>, Vec<String>, bool),
@@ -45,6 +48,7 @@ pub enum Reply {
     Notice(String),
     Bill(V),
     Model(V),
+    Ai(Vec<ai::Row>, bool),
 }
 pub struct App {
     pub ctx: Context,
@@ -54,6 +58,9 @@ pub struct App {
     pub undo: Vec<Arc<State>>,
     pub redo: Vec<Arc<State>>,
     pub style: Style,
+    pub picker: picker::Picker,
+    pub prefs: preferences::Preferences,
+    pub updates: update::Updates,
     pub stamp: V,
     pub selected: Option<usize>,
     pub filter: String,
@@ -68,6 +75,7 @@ pub struct App {
     pub task: Task,
     pub setup: Setup,
     pub bill: Bill,
+    pub ai: ai::Composer,
     pub lib: V,
     pub drafts: V,
     pub browse_drafts: bool,
@@ -142,6 +150,7 @@ impl App {
         render: String,
     ) -> Self {
         let (tx, rx) = channel();
+        let prefs = preferences::Preferences::load(&base);
         let db = Store::new(base);
         let (err, db) = match db {
             Ok(db) => (String::new(), Some(Arc::new(db))),
@@ -155,6 +164,9 @@ impl App {
             undo: vec![],
             redo: vec![],
             style: Style::default(),
+            picker: Default::default(),
+            prefs,
+            updates: Default::default(),
             stamp: json!({}),
             selected: None,
             filter: String::new(),
@@ -169,6 +181,7 @@ impl App {
             task: Task::default(),
             setup: Setup::default(),
             bill: Bill::default(),
+            ai: ai::Composer::default(),
             lib: V::Null,
             drafts: V::Null,
             browse_drafts: false,
@@ -198,10 +211,15 @@ impl App {
             tx,
             rx,
         };
+        app.apply_preferences(true);
         app.reindex();
+        if app.qa.is_none() && app.prefs.current.online {
+            app.updates.check(&app.ctx, &app.prefs.current.channel);
+        }
         if let Some(input) = initial {
             app.perform(Action::Open(input))
         } else if app.qa.is_none()
+            && app.prefs.current.reopen
             && let Some(db) = app.db.clone()
         {
             app.worker("读取最近工程", move || {
@@ -285,6 +303,10 @@ impl App {
                     self.bill.load(v);
                     self.modal = Popup::Bill
                 }
+                Ok(Reply::Ai(rows, model)) => {
+                    self.ai.preview(rows, model);
+                    self.modal = Popup::Ai;
+                }
                 Ok(Reply::Model(v)) => {
                     self.bill.model(v);
                     self.modal = Popup::Bill;
@@ -336,6 +358,12 @@ impl App {
         self.undo.clear();
         self.redo.clear();
         self.style = Style::restore(&self.plan.data.head["desktopView"]);
+        self.picker = Default::default();
+        self.style.print = self.prefs.current.print.clone();
+        if self.plan.data.head["desktopView"].is_null() {
+            self.style.height = self.prefs.current.row_height();
+            self.style.view = self.prefs.current.start;
+        }
         self.revision += 1;
         self.filter.clear();
         self.critical = false;
@@ -406,6 +434,10 @@ impl App {
         })
     }
     pub fn request(&mut self, act: Action) {
+        if self.updates.installing() {
+            self.err = "正在安装更新，请稍候。".into();
+            return;
+        }
         if !self.busy.is_empty() {
             self.err = "文件操作正在进行，请完成后再切换或退出。".into();
             return;
@@ -422,6 +454,9 @@ impl App {
         }
     }
     pub fn dismiss(&mut self) {
+        if self.updates.installing() {
+            return;
+        }
         self.modal = if self.modal == Popup::Guard {
             self.previous_modal
         } else {
@@ -448,6 +483,18 @@ impl App {
                 self.message = "已载入船闸示例".into()
             }
             Action::Bill => self.modal = Popup::Bill,
+            Action::UseAi(v) => match Plan::open(v, true) {
+                Ok((p, notes)) => {
+                    self.reset(p, notes);
+                    self.mark();
+                    self.message = "已另建试排计划，请核对工期、资源及搭接关系后保存。".into();
+                    self.ai = ai::Composer::default();
+                }
+                Err(e) => {
+                    self.modal = Popup::Ai;
+                    self.err = e.1;
+                }
+            },
             Action::UseBill(v) => match Plan::open(v, true) {
                 Ok((p, notes)) => {
                     self.reset(p, notes);
@@ -498,7 +545,8 @@ impl App {
         self.dirty = true;
         self.revision += 1;
         self.last_change = Some(Instant::now());
-        self.ctx.request_repaint_after(Duration::from_secs(2))
+        self.ctx
+            .request_repaint_after(Duration::from_secs(self.prefs.current.autosave))
     }
     pub fn apply(&mut self, state: State, index: Option<usize>) -> Result<()> {
         let t = Instant::now();
@@ -517,6 +565,7 @@ impl App {
                     || i >= next.len()
                     || self.plan.row(i)["group"] != next.row(i)["group"]
             });
+        self.style.map_renamed(&self.plan, &next);
         self.plan = next;
         self.selected = index;
         self.curves = None;
@@ -539,6 +588,7 @@ impl App {
                     } else {
                         self.redo.push(self.plan.data.clone())
                     }
+                    self.style.map_renamed(&self.plan, &p);
                     self.plan = p;
                     self.selected = self.selected.filter(|&i| i < self.plan.len());
                     self.reindex();
@@ -669,6 +719,7 @@ impl App {
     fn render_frame(&mut self, c: &Context) {
         let t = Instant::now();
         self.receive();
+        self.updates.poll();
         if c.input(|i| i.viewport().close_requested()) && !self.closing {
             c.send_viewport_cmd(ViewportCommand::CancelClose);
             self.request(Action::Exit);
@@ -692,11 +743,12 @@ impl App {
             && self.db.is_some()
             && let Some(t) = self.last_change
         {
-            if t.elapsed() >= Duration::from_secs(2) {
+            let after = Duration::from_secs(self.prefs.current.autosave);
+            if t.elapsed() >= after {
                 self.last_change = None;
                 self.store(false, false)
             } else {
-                c.request_repaint_after(Duration::from_secs(2).saturating_sub(t.elapsed()))
+                c.request_repaint_after(after.saturating_sub(t.elapsed()))
             }
         }
         if self.modal == Popup::None
@@ -777,6 +829,144 @@ mod tests {
                 modifiers,
             )
         }
+    }
+    #[test]
+    fn slope_count_keyboard_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        c_ui::configure(&ctx);
+        let mut a = App::with_context(
+            ctx,
+            dir.path().into(),
+            dir.path().into(),
+            Instant::now(),
+            None,
+            None,
+            String::new(),
+        );
+        idle(&mut a);
+        let tasks: Vec<_> = (1..=30)
+            .map(|i| {
+                json!({
+                    "id":i.to_string(), "name":format!("明细{i}"), "duration":i, "predecessors":[]
+                })
+            })
+            .collect();
+        let raw = json!({"version":2,"start":"2026-12-01","name":"工序对比",
+            "tasks":tasks, "desktopView":{"view":"进度斜率图","group":"group","scope":"1"}});
+        a.reset(Plan::open(raw, true).unwrap().0, vec![]);
+        idle(&mut a);
+        let click = |a: &mut App, x| {
+            for pressed in [true, false] {
+                pointer(a, x, 220., Some(pressed));
+            }
+            idle(a);
+        };
+        let type_count = |a: &mut App, n: &str| {
+            assert!(a.ctx.wants_keyboard_input());
+            frame(a, vec![Event::Text(n.to_owned())], Modifiers::NONE);
+            key(a, Key::Enter, false);
+            idle(a);
+        };
+        let len = |a: &App| a.curves.as_ref().unwrap().paths.len();
+        assert_eq!(a.style.group, "task");
+        assert_eq!(len(&a), 12);
+        click(&mut a, 442.);
+        type_count(&mut a, "17");
+        assert_eq!(a.style.slope_count, SlopeCount::Manual(17));
+        assert_eq!(len(&a), 17);
+        assert_eq!(a.style.view, View::Slope);
+        click(&mut a, 525.);
+        type_count(&mut a, "abc");
+        assert_eq!(len(&a), 17);
+        key(&mut a, Key::S, true);
+        idle(&mut a);
+        let saved = a.db.as_ref().unwrap().current().unwrap();
+        assert_eq!(
+            Style::restore(&saved["project"]["desktopView"]).slope_count,
+            SlopeCount::Manual(17)
+        );
+        click(&mut a, 525.);
+        type_count(&mut a, "0");
+        assert_eq!(len(&a), 1);
+        click(&mut a, 525.);
+        type_count(&mut a, "999");
+        assert_eq!(len(&a), 30);
+        click(&mut a, 607.);
+        assert_eq!(a.style.slope_count, SlopeCount::All);
+        assert_eq!(len(&a), 30);
+        click(&mut a, 360.);
+        assert_eq!(a.style.slope_count, SlopeCount::Auto);
+        assert_eq!(len(&a), 12);
+        assert_eq!(a.plan.calc.duration, 30);
+        assert_eq!(a.plan.len(), 30);
+        let mut row = a.plan.row(0).clone();
+        row["duration"] = 40.into();
+        a.apply(a.plan.data.change(0, row, false).unwrap(), Some(0))
+            .unwrap();
+        idle(&mut a);
+        let first = |a: &App| a.curves.as_ref().unwrap().model["series"][0]["key"].clone();
+        assert_eq!(first(&a), "1");
+        a.undo(false);
+        idle(&mut a);
+        assert_eq!(first(&a), "19");
+    }
+    #[test]
+    fn checkbox_edits_auto_list_and_keeps_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        c_ui::configure(&ctx);
+        let mut a = App::with_context(
+            ctx,
+            dir.path().into(),
+            dir.path().into(),
+            Instant::now(),
+            None,
+            None,
+            String::new(),
+        );
+        idle(&mut a);
+        let tasks:Vec<_>=(1..=24).map(|i|json!({"id":format!("t{i}"),"name":format!("任务{i}"),"duration":i,"predecessors":[]})).collect();
+        let raw = json!({"version":2,"start":"2026-12-01","name":"勾选测试","tasks":tasks});
+        a.reset(Plan::open(raw, true).unwrap().0, vec![]);
+        a.set_view(View::Slope);
+        idle(&mut a);
+        let click = |a: &mut App, x, y| {
+            for pressed in [true, false] {
+                pointer(a, x, y, Some(pressed));
+            }
+            idle(a);
+        };
+        let count = |a: &App| a.curves.as_ref().unwrap().paths.len();
+        assert_eq!(count(&a), 12);
+        click(&mut a, 805., 220.);
+        assert!(a.picker.open);
+        click(&mut a, 42., 329.);
+        assert_eq!(count(&a), 13);
+        assert!(a.style.picked.as_ref().unwrap().contains("t1"));
+        a.picker.query = "任务24".into();
+        idle(&mut a);
+        click(&mut a, 42., 329.);
+        assert_eq!(count(&a), 12);
+        assert!(!a.style.picked.as_ref().unwrap().contains("t24"));
+        assert!(a.style.picked.as_ref().unwrap().contains("t1"));
+        let path = dir.path().join("选择.json");
+        files::export(&a.plan, &a.style, &path, "json").unwrap();
+        let q = Plan::open(storage::read_json(&path).unwrap(), true)
+            .unwrap()
+            .0;
+        a.reset(q, vec![]);
+        idle(&mut a);
+        assert!(a.style.picked.as_ref().unwrap().contains("t1"));
+        assert_eq!(count(&a), 12);
+        click(&mut a, 360., 220.);
+        assert!(a.style.picked.is_none());
+        assert_eq!(a.curves.as_ref().unwrap().model["series"][0]["key"], "t13");
+        a.style.set_picked(Default::default());
+        a.curves = None;
+        idle(&mut a);
+        assert_eq!(count(&a), 0);
+        assert!(a.curves.as_ref().unwrap().model["issues"][0].is_string());
     }
     #[test]
     fn controls_and_recovery() {

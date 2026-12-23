@@ -43,7 +43,7 @@ pub fn read_json(file: &Path) -> Result<V> {
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
         .map_err(|_| ApiError(422, "工程文件 JSON 无效，请打开历史备份或其他工程。".into()))
 }
-fn write_file(file: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_file(file: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = NamedTempFile::new_in(file.parent().unwrap())?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;

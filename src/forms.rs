@@ -474,7 +474,8 @@ impl App {
                 if ui
                     .add_sized(
                         [184., 40.],
-                        Button::new(*label).selected(self.selected_format == j),
+                        Button::new(self.style.print.format_label(j, label))
+                            .selected(self.selected_format == j),
                     )
                     .clicked()
                 {
@@ -487,9 +488,9 @@ impl App {
         line(
             ui,
             match fmt {
-                "pdf" => "横向 A3，嵌入中文子集字体。每页重复表头，按完整工作行分幅。",
+                "pdf" => "横向矢量图，嵌入中文子集字体。每页重复表头，按完整工作行分幅。",
                 "xlsx" => "含工作明细、分期工作日、计划曲线、编制口径和月度计划。",
-                "svg" | "png" => "按 A3 图幅输出，多幅时新建同名文件夹，每幅独立编号。",
+                "svg" | "png" => "按打印设置输出，多幅时新建同名文件夹，每幅独立编号。",
                 "json" => "保留任务、工作日历、基准、来源和扩展字段，可再次编辑。",
                 "xml" => "适用于基础 Project 数据交换。复杂日历和约束需回原软件核对。",
                 _ => "CSV 不包含完整日历和来源信息。",
@@ -497,9 +498,17 @@ impl App {
             13.5,
             INK,
         );
+        if matches!(fmt, "pdf" | "svg" | "png") {
+            line(ui, &self.style.print.summary(), 13., TEAL);
+            if ui.button("打印输出设置").clicked() {
+                self.prefs.edit = self.prefs.current.clone();
+                self.prefs.tab = 1;
+                self.modal = Popup::Preferences;
+            }
+        }
         line(
             ui,
-            "默认导出完整工程，忽略行筛选和屏幕缩放。文件重名时请改名。",
+            "斜率图按当前选择导出，其他视图忽略行筛选和屏幕缩放。文件重名时请改名。",
             13.,
             MUTED,
         );
@@ -513,7 +522,11 @@ impl App {
                 Local::now().format("%m%d_%H%M%S"),
                 fmt
             );
-            if let Some(mut path) = rfd::FileDialog::new()
+            let mut dialog = rfd::FileDialog::new();
+            if self.prefs.current.folder.is_dir() {
+                dialog = dialog.set_directory(&self.prefs.current.folder);
+            }
+            if let Some(mut path) = dialog
                 .set_title("导出成果")
                 .add_filter(fmt, &[fmt])
                 .set_file_name(suggested)
@@ -538,6 +551,7 @@ impl App {
             Popup::Editor => 710.,
             Popup::Library => 690.,
             Popup::Bill => (c.screen_rect().width() - 110.).min(1160.),
+            Popup::Ai => (c.screen_rect().width() - 88.).min(780.),
             Popup::Guard | Popup::Delete => 495.,
             _ => 614.,
         };
@@ -557,6 +571,7 @@ impl App {
                         }
                     }
                     Popup::Library=>self.library_dialog(ui),
+                    Popup::Preferences=>self.preferences_dialog(ui)?,
                     Popup::Export=>self.export_dialog(ui),
                     Popup::Delete=>if let Some(i)=self.selected{
                         let t=self.plan.row(i);heading(ui,"删除工作",s(&t["id"]));ui.label(s(&t["name"]));
@@ -591,12 +606,15 @@ impl App {
                         if primary(ui,"保存记录"){self.save_records()?;self.style.actual=true}
                     }
                     Popup::Help=>{
-                        heading(ui,"智能进度计划","原生桌面版   6.0.0");
+                        heading(ui,"智能进度计划",concat!("原生桌面版   ",env!("CARGO_PKG_VERSION")));
+                        ui.label("斜率图可自动生成、输入数量或勾选工序。勾选实时更新，红字为关键工作。");
+                        ui.label("右上角设置可调整界面、自动保存、图幅、输出目录和软件更新。");
                         for t in ["Ctrl + N 新建    Ctrl + O 打开    Ctrl + S 保存    Ctrl + Shift + S 另存","Ctrl + E 导出    Ctrl + Z 撤销    Ctrl + Y 重做    Ctrl + F 筛选","拖动横道条调整最早开工，拖动右端调整工期，仍受日历和依赖约束。","按 1 至 5 切换视图，双击工作编辑，右键可插入、移动或删除。","Insert 新增    F2 编辑    Delete 删除    ↑ ↓ 选择    Esc 取消","点击缩放百分比还原图宽，底部滑条或 Shift + 滚轮横移。","双代号图以编号识别事件。含搭接或时距时按扩展事件图核读。","工程文件保存在程序旁的工程文件目录。导入文件作为新副本处理。"]{ui.label(t);}
                         line(ui,&self.render,13.,TEAL);ui.label(format!("当前屏幕绘制 {} 行，上一帧界面构建 {:.2} ms",self.visible_count,self.frame_ms));
                         if !self.notes.is_empty()&&ui.button("查看工程核对信息").clicked(){self.modal=Popup::Info}
                     }
                     Popup::Bill=>self.bill_dialog(ui)?,
+                    Popup::Ai=>self.ai_dialog(ui)?,
                 }Ok(())
             }).inner.unwrap_or_else(|e|self.err=e.1);
             if !self.err.is_empty(){line(ui,&fit(&self.err,width-12.,13.),13.,RED);ui.label(if self.err.chars().count()>42{"可在状态栏悬停查看详细信息。"}else{""});}

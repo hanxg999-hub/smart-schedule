@@ -1,7 +1,71 @@
 //! 用工作边界的增量积分构造进度曲线。工序按占用日均匀推进，里程碑不计入权重。
 use crate::project::{numeric, text};
 use serde_json::{Value as V, json};
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap, HashSet},
+};
+
+// 只在斜率图按工序显示时筛选。先按关键性和工期排序，再优先覆盖不同的
+// 上级任务、分区或 WBS 父项。最后还原计划表行序，不合并同名工作。
+fn main_tasks(tasks: &mut Vec<&V>, limit: usize) {
+    if limit == 0 || limit >= tasks.len() {
+        return;
+    }
+    let mut ranked: Vec<_> = tasks.iter().copied().enumerate().collect();
+    ranked.sort_by_key(|&(_, t)| {
+        (
+            t["critical"] != true,
+            Reverse(t["duration"].as_i64().unwrap_or(0)),
+        )
+    });
+    // 同工期的关键工作跨越截取位置时，从这一档等距选取，避免串行计划只显示开头。
+    let cutoff = ranked[limit - 1].1;
+    if ranked[limit].1["critical"] == true && ranked[limit].1["duration"] == cutoff["duration"] {
+        let tied = |t: &V| t["critical"] == true && t["duration"] == cutoff["duration"];
+        let start = ranked[..limit].partition_point(|&(_, t)| !tied(t));
+        let end = limit + ranked[limit..].partition_point(|&(_, t)| tied(t));
+        let slots = limit - start;
+        for j in 0..slots {
+            let pick = start + j * (end - start - 1) / slots.saturating_sub(1).max(1);
+            ranked[start + j] = ranked[pick];
+        }
+    }
+    let mut packages = HashSet::new();
+    let mut names = HashSet::new();
+    let mut chosen = Vec::with_capacity(limit);
+    let mut rest = Vec::new();
+    let mut repeated = Vec::new();
+    for (i, t) in ranked {
+        let critical = t["critical"] == true;
+        if !names.insert(t["name"].as_str().unwrap_or_default().trim()) && !critical {
+            repeated.push(i);
+            continue;
+        }
+        let parent = |k: &str| {
+            t.get(k)
+                .and_then(V::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let package = parent("parentId")
+            .map(|v| (0, v))
+            .or_else(|| parent("group").map(|v| (1, v)))
+            .or_else(|| parent("wbs")?.rsplit_once('.').map(|(v, _)| (2, v)));
+        let first = packages.insert(package);
+        if critical || first {
+            chosen.push(i);
+            if chosen.len() == limit {
+                break;
+            }
+        } else {
+            rest.push(i);
+        }
+    }
+    chosen.extend(rest.into_iter().chain(repeated).take(limit - chosen.len()));
+    chosen.sort_unstable();
+    *tasks = chosen.into_iter().map(|i| tasks[i]).collect();
+}
 
 fn weight(t: &V, basis: &str) -> Option<f64> {
     match basis {
@@ -63,7 +127,7 @@ pub fn compute(data: &V, raw: bool) -> V {
         _ => ("duration", "工期加权"),
     };
     let horizon = data["horizon"].as_i64().unwrap_or(0);
-    let tasks: Vec<_> = data["tasks"]
+    let mut tasks: Vec<_> = data["tasks"]
         .as_array()
         .into_iter()
         .flatten()
@@ -72,7 +136,14 @@ pub fn compute(data: &V, raw: bool) -> V {
     if raw {
         return cumulative(&tasks, basis, horizon);
     }
-    let grouping = data["grouping"].as_str().unwrap_or("owner");
+    let slope = data["view"] == "slope";
+    let grouping = data["grouping"].as_str().unwrap_or("task");
+    if slope
+        && grouping == "task"
+        && let Some(limit) = data["taskCount"].as_u64().filter(|&n| n > 0)
+    {
+        main_tasks(&mut tasks, limit as usize);
+    }
     let mut indices = HashMap::new();
     let mut groups: Vec<Group> = vec![];
     for &t in &tasks {
@@ -110,26 +181,17 @@ pub fn compute(data: &V, raw: bool) -> V {
         .iter()
         .map(|g| json!({"key":g.key,"name":g.name}))
         .collect();
-    let mut model = json!({"basis":basis,"label":label,"groups":menu,"scope":null,"series":[],"issues":[],"horizon":horizon,"unit":""});
+    let mut model = json!({"basis":basis,"label":label,"groups":menu,"series":[],"issues":[],"horizon":horizon,"unit":""});
     if tasks.is_empty() || horizon <= 0 {
         model["issues"] = json!(["需要至少一项具有工期的工作。"]);
         return model;
     }
-    let all = data["allowAll"] == true;
-    if data["view"] != "slope" {
+    if !slope {
         groups = vec![Group {
             key: String::new(),
             name: "全项目计划完成率".into(),
             tasks,
         }];
-    } else if let Some(idx) = groups
-        .iter()
-        .position(|g| data["scope"] == g.key)
-        .or_else(|| (!all && groups.len() > 8).then_some(0))
-    {
-        let g = groups.swap_remove(idx);
-        model["scope"] = g.key.clone().into();
-        groups = vec![g];
     }
     let mut missing = vec![];
     let mut units = vec![];
@@ -167,7 +229,7 @@ pub fn compute(data: &V, raw: bool) -> V {
     }
     if units.len() > 1 {
         issues.push(format!(
-            "所选工作包含不同计量单位（{}），请按同单位筛选或选用其他权重。",
+            "所选工作包含不同计量单位（{}），请核对单位或选用其他权重。",
             units[..units.len().min(6)].join("、")
         ))
     } else if units.len() == 1 {
@@ -180,8 +242,14 @@ pub fn compute(data: &V, raw: bool) -> V {
                 .map(|g| {
                     let mut line = cumulative(&g.tasks, basis, horizon);
                     line["name"] = g.name.clone().into();
-                    if all && !g.key.is_empty() {
-                        line["key"] = g.key.clone().into()
+                    if slope {
+                        line["key"] = g.key.clone().into();
+                        line["taskCount"] = g.tasks.len().into();
+                        if grouping == "task" {
+                            let t = g.tasks[0];
+                            line["duration"] = t["duration"].clone();
+                            line["critical"] = (t["critical"] == true).into();
+                        }
                     }
                     line
                 })
@@ -195,6 +263,94 @@ pub fn compute(data: &V, raw: bool) -> V {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slope_equal_critical_tasks_cover_the_plan() {
+        let rows: Vec<_> = (1..=100)
+            .map(|i| json!({"id":i,"name":"节段","duration":1,"critical":true}))
+            .collect();
+        let mut tasks = rows.iter().collect();
+        main_tasks(&mut tasks, 4);
+        assert_eq!(
+            tasks
+                .iter()
+                .map(|t| t["id"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 34, 67, 100]
+        );
+    }
+    #[test]
+    fn slope_groups_do_not_restore_old_single_scope() {
+        let tasks: Vec<_> = (1..=15).map(|i| json!({
+            "id":i, "name":format!("工序{i}"), "group":format!("区{i}"), "owner":format!("队{i}"),
+            "wbs":i, "duration":1, "es":i-1, "ef":i
+        })).collect();
+        for group in ["task", "owner", "group"] {
+            let m = compute(
+                &json!({"tasks":tasks, "horizon":15, "view":"slope",
+                "grouping":group, "scope":"1"}),
+                false,
+            );
+            let lines = m["series"].as_array().unwrap();
+            assert_eq!(lines.len(), 15);
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| l["points"].as_array().unwrap().last().unwrap()["percent"] == 100.0)
+            );
+        }
+    }
+    #[test]
+    fn slope_ranks_then_restores_plan_order() {
+        let mut data = json!({"view":"slope","horizon":30,"tasks":[
+            {"id":"a","name":"面层","group":"一区","duration":10,"es":0,"ef":10},
+            {"id":"b","name":"开挖","group":"二区","duration":15,"es":0,"ef":15},
+            {"id":"c","name":"开挖","group":"三区","duration":12,"es":0,"ef":12},
+            {"id":"d","name":"垫层","group":"二区","duration":14,"es":0,"ef":14},
+            {"id":"e","name":"关键工作","group":"四区","duration":2,"es":28,"ef":30,"critical":true},
+            {"id":"f","name":"里程碑","duration":0,"es":30,"ef":30,"critical":true}
+        ]});
+        for (n, keys) in [
+            (1, "e"),
+            (2, "be"),
+            (3, "abe"),
+            (4, "abde"),
+            (5, "abcde"),
+            (100, "abcde"),
+        ] {
+            data["taskCount"] = n.into();
+            let m = compute(&data, false);
+            assert_eq!(
+                m["series"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|l| text(&l["key"]))
+                    .collect::<String>(),
+                keys
+            );
+        }
+        data["view"] = "curve".into();
+        data["taskCount"] = 1.into();
+        let m = compute(&data, false);
+        assert_eq!(m["series"][0]["totalWeight"], 53.0);
+    }
+    #[test]
+    fn slope_checks_only_selected_weights_and_requires_work() {
+        let mut data = json!({"view":"slope", "basis":"amount", "taskCount":1, "horizon":5, "tasks":[
+            {"id":1,"name":"施工","duration":5,"es":0,"ef":5,"contractAmount":50},
+            {"id":2,"name":"准备","duration":2,"es":0,"ef":2}
+        ]});
+        assert_eq!(compute(&data, false)["series"][0]["totalWeight"], 50.0);
+        data["taskCount"] = 2.into();
+        assert!(
+            compute(&data, false)["issues"][0]
+                .as_str()
+                .unwrap()
+                .contains("准备")
+        );
+        data["tasks"] = json!([{"id":1,"duration":0}]);
+        assert!(compute(&data, false)["issues"][0].is_string());
+    }
     #[test]
     fn curve_integral() {
         let m = compute(

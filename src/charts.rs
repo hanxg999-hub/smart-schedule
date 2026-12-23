@@ -2,6 +2,7 @@ use crate::{V, ink::*, plan::*};
 use chrono::{Datelike, Duration, NaiveDate};
 use lantu::project::{date, numeric, text};
 use std::ops::Range;
+use std::{collections::BTreeSet, sync::Arc};
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum View {
     #[default]
@@ -26,6 +27,30 @@ impl View {
         matches!(self, Self::Slope | Self::Curve)
     }
 }
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum SlopeCount {
+    #[default]
+    Auto,
+    Manual(usize),
+    All,
+}
+impl SlopeCount {
+    pub fn resolve(self, available: usize) -> usize {
+        match self {
+            Self::Auto => (available as f64).sqrt().ceil().max(12.) as usize,
+            Self::Manual(n) => n.max(1),
+            Self::All => available,
+        }
+        .min(available)
+    }
+    fn setting(self) -> V {
+        match self {
+            Self::Auto => "auto".into(),
+            Self::Manual(n) => n.into(),
+            Self::All => "all".into(),
+        }
+    }
+}
 #[derive(Clone, PartialEq)]
 pub struct Style {
     pub view: View,
@@ -35,7 +60,9 @@ pub struct Style {
     pub actual: bool,
     pub basis: String,
     pub group: String,
-    pub scope: String,
+    pub slope_count: SlopeCount,
+    pub picked: Option<Arc<BTreeSet<String>>>,
+    pub print: crate::preferences::Print,
     pub height: f32,
     pub zoom: f32,
     pub shift: f32,
@@ -49,8 +76,10 @@ impl Default for Style {
             ranked: false,
             actual: true,
             basis: "duration".into(),
-            group: "group".into(),
-            scope: String::new(),
+            group: "task".into(),
+            slope_count: SlopeCount::Auto,
+            picked: None,
+            print: Default::default(),
             height: 42.,
             zoom: 1.,
             shift: 0.,
@@ -60,7 +89,7 @@ impl Default for Style {
 impl Style {
     pub fn settings(&self) -> V {
         serde_json::json!({"view":self.view.label(),"baseline":self.baseline,"logic":self.links,"actual":self.actual,"ranked":self.ranked,
-            "basis":self.basis,"group":self.group,"scope":self.scope,"compact":self.height<39.})
+            "basis":self.basis,"group":self.group,"slopeCount":self.slope_count.setting(),"slopePicked":self.picked.as_deref(),"compact":self.height<39.})
     }
     pub fn restore(v: &V) -> Self {
         let mut st = Self::default();
@@ -74,10 +103,24 @@ impl Style {
         if BASES.iter().any(|&(name, _)| v["basis"] == name) {
             st.basis = text(&v["basis"])
         }
-        if GROUPS.iter().any(|&(name, _)| v["group"] == name) {
+        // 6.0 的 scope 可能是程序自动写入的首行。旧工程首次改为按工序自动生成。
+        if !v["slopeCount"].is_null() && GROUPS.iter().any(|&(name, _)| v["group"] == name) {
             st.group = text(&v["group"])
         }
-        st.scope = text(&v["scope"]);
+        st.slope_count = match &v["slopeCount"] {
+            x if x == "all" => SlopeCount::All,
+            x => x
+                .as_u64()
+                .filter(|&n| n > 0)
+                .map_or(SlopeCount::Auto, |n| SlopeCount::Manual(n as usize)),
+        };
+        st.picked = v["slopePicked"].as_array().map(|ids| {
+            Arc::new(
+                ids.iter()
+                    .filter_map(|id| id.as_str().filter(|k| !k.is_empty()).map(str::to_owned))
+                    .collect(),
+            )
+        });
         if v["compact"] == true {
             st.height = 33.
         }
@@ -92,7 +135,7 @@ pub const BASES: [(&str, &str); 5] = [
     ("weight", "核定权重"),
 ];
 pub const GROUPS: [(&str, &str); 3] =
-    [("group", "按分区"), ("owner", "按班组"), ("task", "按工序")];
+    [("task", "按工序"), ("group", "按分区"), ("owner", "按班组")];
 pub const HEADER: f32 = 49.;
 pub struct Frame<'a> {
     pub p: &'a Plan,
@@ -680,7 +723,10 @@ fn path(line: &V) -> Vec<(f32, f32)> {
         .map(|(x, y)| (x as f32, y as f32))
         .collect()
 }
+pub const SLOPES_PER_PAGE: usize = 20;
 pub struct Curves {
+    pub slope: bool,
+    pub per_page: usize,
     pub paths: Vec<Vec<(f32, f32)>>,
     pub model: V,
     pub base: Option<V>,
@@ -690,10 +736,18 @@ pub struct Curves {
 impl Curves {
     pub fn new(p: &Plan, style: &Style) -> Self {
         let slope = style.view == View::Slope;
-        let model = p.curve(slope, &style.basis, &style.group, &style.scope, false);
+        let by_task = slope && style.group == "task";
+        let picked = if by_task {
+            style.picked.as_deref()
+        } else {
+            None
+        };
+        let count =
+            (by_task && picked.is_none()).then(|| style.slope_count.resolve(p.active_tasks));
+        let model = p.curve(slope, &style.basis, &style.group, count, picked, false);
         let mut note = String::new();
         let base = (style.baseline && !slope)
-            .then(|| p.curve(false, &style.basis, &style.group, "", true))
+            .then(|| p.curve(false, &style.basis, &style.group, None, None, true))
             .filter(|v| {
                 note = text(&v["issues"][0]);
                 !v["series"][0].is_null()
@@ -731,6 +785,8 @@ impl Curves {
             .map(path)
             .collect();
         Self {
+            slope,
+            per_page: style.print.lines,
             paths,
             model,
             base,
@@ -738,17 +794,47 @@ impl Curves {
             note,
         }
     }
-    pub fn draw(&self, c: &mut Ink<'_>, w: f32, h: f32) {
+    pub fn pages(&self) -> usize {
+        if self.slope {
+            self.paths.len().div_ceil(self.per_page).max(1)
+        } else {
+            1
+        }
+    }
+    // 屏幕斜率图用独立滚动清单，保持全部曲线可见。仅纸面按图例容量分幅。
+    pub fn draw(
+        &self,
+        c: &mut Ink<'_>,
+        w: f32,
+        h: f32,
+        page: Option<usize>,
+        highlight: Option<usize>,
+    ) {
         if let Some(err) = self.model["issues"][0].as_str() {
             c.label(24., 60., 15., -1, RED, &fit(err, w - 45., 15.));
             return;
         }
-        let series = self.model["series"].as_array().unwrap();
+        let all = self.model["series"].as_array().unwrap();
+        let first = page.unwrap_or(0) * self.per_page;
+        let series = if page.is_some() && self.slope {
+            &all[first..(first + self.per_page).min(all.len())]
+        } else {
+            &all[..]
+        };
         let horizon = value(&self.model["horizon"]).max(1) as f32;
-        let cols = ((w - 60.) / 215.).floor().clamp(1., 5.) as usize;
+        let inline = !self.slope || page.is_some();
+        let cols = if self.slope {
+            4
+        } else {
+            ((w - 60.) / 215.).floor().clamp(1., 5.) as usize
+        };
         let count =
             series.len() + usize::from(self.base.is_some()) + usize::from(!self.records.is_empty());
-        let top = 24. + count.div_ceil(cols) as f32 * 27.;
+        let top = if inline {
+            24. + count.div_ceil(cols) as f32 * 27.
+        } else {
+            18.
+        };
         let grid_w = (w - 120.).max(50.);
         let grid_h = (h - top - 74.).max(45.);
         let x = |a: f32| 70. + grid_w * a / horizon;
@@ -792,25 +878,44 @@ impl Curves {
             GOLD,
             &fit(&self.note, w - 360., 12.5),
         );
-        for (i, line) in series
+        let draw_order = series
             .iter()
             .chain(self.base.as_ref().map(|v| &v["series"][0]))
             .enumerate()
-        {
+            .filter(|(i, _)| Some(*i) != highlight)
+            .chain(highlight.and_then(|i| series.get(i).map(|line| (i, line))));
+        for (i, line) in draw_order {
             let base = i >= series.len();
-            let col = if base { MUTED } else { PALETTE[i % 8] };
-            legend(
-                c,
-                i,
-                if base {
-                    "基准进度"
-                } else {
-                    s(&line["name"])
-                },
-                col,
-            );
+            let active = highlight == Some(i);
+            let col = if base {
+                MUTED
+            } else if highlight.is_some() && !active {
+                rgb(0xcbd9e4)
+            } else {
+                curve_color(first + i)
+            };
+            if inline {
+                legend(
+                    c,
+                    i,
+                    if base {
+                        "基准进度"
+                    } else {
+                        s(&line["name"])
+                    },
+                    col,
+                );
+            }
             let mut last = None;
-            let pts = &self.paths[i];
+            let pts = &self.paths[first + i];
+            let dense = self.slope && series.len() > SLOPES_PER_PAGE;
+            let stroke = if active {
+                3.5
+            } else if dense || highlight.is_some() {
+                1.5
+            } else {
+                2.5
+            };
             for (j, &(day, progress)) in pts.iter().enumerate() {
                 let xx = x(day);
                 let yy = y(progress);
@@ -825,10 +930,10 @@ impl Curves {
                     if base {
                         c.dash(a, b, xx, yy, 1.6, col)
                     } else {
-                        c.line(a, b, xx, yy, 2.5, col)
+                        c.line(a, b, xx, yy, stroke, col)
                     }
                 }
-                if pts.len() < 22 && !base {
+                if pts.len() < 22 && !base && (active || (!dense && highlight.is_none())) {
                     c.dot(xx, yy, 3., WHITE, col)
                 }
                 last = Some((xx, yy))

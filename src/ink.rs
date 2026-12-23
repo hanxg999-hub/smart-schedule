@@ -16,7 +16,7 @@ pub const LINE: C = rgb(0xdbe5ed);
 pub const PAPER: C = rgb(0xf4f8fb);
 pub const WHITE: C = C::WHITE;
 pub const SELECT: C = rgb(0xe1f5f3);
-pub const PALETTE: [C; 8] = [
+const PALETTE: [C; 20] = [
     TEAL,
     BLUE,
     rgb(0xc57514),
@@ -25,7 +25,25 @@ pub const PALETTE: [C; 8] = [
     rgb(0x54882a),
     rgb(0x546486),
     rgb(0x158bbe),
+    rgb(0xcc4c33),
+    rgb(0x377353),
+    rgb(0xa67704),
+    rgb(0x554bc1),
+    rgb(0x9b543a),
+    rgb(0x08718e),
+    rgb(0xb54899),
+    rgb(0x7a8416),
+    rgb(0x0864dc),
+    rgb(0x974256),
+    rgb(0x149c76),
+    rgb(0x6e48a2),
 ];
+pub fn curve_color(i: usize) -> C {
+    PALETTE.get(i).copied().unwrap_or_else(|| {
+        let hue = (i as f32 * 0.618_034).fract();
+        egui::ecolor::Hsva::new(hue, 0.94, 0.36, 1.).into()
+    })
+}
 pub fn hex(c: C) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }

@@ -287,6 +287,7 @@ pub struct Plan {
     pub data: Arc<State>,
     pub calc: Schedule,
     pub progress: f64,
+    pub active_tasks: usize,
     pub months: Vec<Month>,
     pub network: Arc<OnceLock<std::result::Result<Graph, String>>>,
     pub ids: Arc<HashMap<String, usize>>,
@@ -353,6 +354,7 @@ impl Plan {
             .map(|p| p.network.clone())
             .unwrap_or_default();
         Ok(Arc::new(Self {
+            active_tasks: data.durations.iter().filter(|&&d| d > 0).count(),
             data,
             calc,
             ids,
@@ -471,14 +473,23 @@ impl Plan {
             .as_ref()
             .map_err(|e| ApiError(422, e.clone()))
     }
-    pub fn curve(&self, slope: bool, basis: &str, group: &str, scope: &str, baseline: bool) -> V {
-        let mut data = json!({"view":if slope{"slope"}else{"curve"},"basis":basis,"grouping":group,"horizon":self.calc.duration,"scope":scope});
+    pub fn curve(
+        &self,
+        slope: bool,
+        basis: &str,
+        group: &str,
+        task_count: Option<usize>,
+        picked: Option<&std::collections::BTreeSet<String>>,
+        baseline: bool,
+    ) -> V {
+        let mut data = json!({"view":if slope{"slope"}else{"curve"},"basis":basis,"grouping":group,"horizon":self.calc.duration,"taskCount":task_count});
         let mut missing = false;
         data["tasks"] = V::Array(
             self.data
                 .rows
                 .iter()
                 .enumerate()
+                .filter(|(_, t)| picked.is_none_or(|ids| ids.contains(s(&t["id"]))))
                 .map(|(i, t)| {
                     let z = self.calc.times[i];
                     let (mut a, mut b) = (z.es, z.ef);
@@ -497,6 +508,12 @@ impl Plan {
                         }
                     }
                     let mut row = json!({"es":a,"ef":b,"duration":b-a});
+                    if slope && group == "task" {
+                        row["critical"] = z.critical().into();
+                        if let Some(parent) = t.get("parentId") {
+                            row["parentId"] = parent.clone()
+                        }
+                    }
                     for k in [
                         "id",
                         "name",
@@ -519,7 +536,11 @@ impl Plan {
         if missing {
             return json!({"issues":["基准日期缺失、超出计划范围或无工作日。"]});
         }
-        lantu::curves::compute(&data, false)
+        let mut model = lantu::curves::compute(&data, false);
+        if picked.is_some() && model["groups"].as_array().is_some_and(Vec::is_empty) {
+            model["issues"] = json!(["请勾选需要对比的工序，或选择自动生成。"]);
+        }
+        model
     }
 }
 pub fn example() -> Arc<Plan> {

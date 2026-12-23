@@ -1,4 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod ai;
 mod c_ui;
 mod charts;
 mod draft;
@@ -9,6 +10,9 @@ mod files;
 mod forms;
 mod ink;
 mod plan;
+mod picker;
+mod preferences;
+mod update;
 mod plugins;
 mod qa;
 mod review;
@@ -191,6 +195,7 @@ fn run(args: &[String], started: Instant) -> Result<()> {
 fn main() {
     let started = Instant::now();
     let args = std::env::args().collect::<Vec<_>>();
+    let original_path=std::env::current_exe();
     let inspect = args
         .iter()
         .position(|v| matches!(v.as_str(), "--inspect" | "--stress" | "--probe"))
@@ -228,5 +233,12 @@ fn main() {
                 .show();
         }
         std::process::exit(1)
+    }
+    if update::RESTART.load(std::sync::atomic::Ordering::SeqCst) && let Ok(exe)=original_path {
+        let mut next=std::process::Command::new(&exe);
+        if let Some(pair)=args.windows(2).find(|a|a[0]=="--data-dir"){next.args(pair);}
+        if next.spawn().is_err(){
+            rfd::MessageDialog::new().set_title(APP).set_description("请从原快捷方式重新打开已更新的程序。").show();
+        }
     }
 }

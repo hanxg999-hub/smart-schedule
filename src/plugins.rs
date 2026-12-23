@@ -68,14 +68,14 @@ pub fn mpp(root: &Path, bytes: &[u8]) -> Result<V> {
 pub fn status(root: &Path) -> V {
     let ext = root.join("离线扩展");
     let ready = ext.join("运行环境/python.exe").is_file();
-    json!({"available":ready && ext.join("离线模型/qwen2.5-1.5b-instruct-q4_k_m.gguf").is_file() && ext.join("离线模型/runtime/llama-server.exe").is_file(),
+    json!({"available":ready && ext.join("local_model.py").is_file() && ext.join("离线模型/qwen2.5-1.5b-instruct-q4_k_m.gguf").is_file() && ext.join("离线模型/runtime/llama-server.exe").is_file(),
         "ocr":ready && ext.join("schedule_draft.py").is_file(),"mode":"local","model":"Qwen2.5-1.5B-Instruct","mpp":root.join("组件/mpp_bridge.exe").is_file()})
 }
 pub fn extension(root: &Path, kind: &str, p: &V) -> Result<V> {
     let _lock = EXT
         .try_lock()
         .map_err(|_| ApiError(409, "本机扩展忙，请稍后再试".into()))?;
-    if status(root)[if kind == "schedule" {
+    if status(root)[if matches!(kind, "schedule" | "generate") {
         "available"
     } else {
         "ocr"

@@ -120,6 +120,11 @@ impl Capture {
                 pix.save_png(self.out.join(format!("{:02}.png", self.idx)))
                     .unwrap();
                 self.stats.as_array_mut().unwrap().push(json!({"view":app.style.view.label(),"stage":self.idx,"task_count":app.plan.len(),"duration":app.plan.calc.duration,"finish":app.plan.calc.finish.to_string(),"rows":app.visible_count,"ui_ms":app.frame_ms,"capture_ms":f,"total_ms":ms}));
+                if app.style.view == View::Slope
+                    && let Some(chart) = &app.curves
+                {
+                    self.stats[self.idx]["slope"] = json!({"group":app.style.group,"mode":app.style.settings()["slopeCount"],"available":app.plan.active_tasks,"lines":chart.paths.len()});
+                }
                 self.idx += 1;
                 self.frames = 0;
                 self.waiting = false;
@@ -138,7 +143,7 @@ impl Capture {
                     self.mode = "fast".into()
                 }
             }
-            if (self.mode == "fast" && self.idx >= 1) || self.idx >= 11 {
+            if (self.mode == "fast" && self.idx >= 1) || self.idx >= 17 {
                 let v = json!({"render":app.render,"first_frame_ms":self.first,"screens":self.stats,"benchmarks":self.benchmarks});
                 fs::write(
                     self.out.join("window.json"),
@@ -181,6 +186,22 @@ impl Capture {
                     app.modal = editor::Popup::None;
                     app.go(app.plan.len() - 1);
                 }
+                11 => {
+                    app.set_view(View::Slope);
+                    app.style.group = "task".into();
+                    app.picker.open = true;
+                }
+                12..=14 => {
+                    app.modal = editor::Popup::Preferences;
+                    app.prefs.tab = self.idx - 12;
+                }
+                15 | 16 => {
+                    app.modal = editor::Popup::Ai;
+                    app.ai.example();
+                    if self.idx == 16 {
+                        app.ai.preview(app.ai.line_rows().unwrap(), false);
+                    }
+                }
                 _ => {}
             }
         }
@@ -222,10 +243,16 @@ pub fn verify(root: &Path, input: &Path, out: &Path) -> Result<()> {
     assert_eq!(p.len(), q.len());
     let mut result = json!({"rows":p.len(),"duration":p.calc.duration,"finish":p.calc.finish.to_string(),"critical":p.calc.critical,"summary":p.data.head["sourceSummaryTasks"].as_array().map(Vec::len),"notes":notes,"id":saved["project"]["id"],"export_ms":{}});
     for view in VIEWS {
-        let style = Style {
+        let mut style = Style {
             view,
             ..Default::default()
         };
+        if view == View::Slope {
+            let saved_view = Style::restore(&p.data.head["desktopView"]);
+            style.group = saved_view.group;
+            style.slope_count = saved_view.slope_count;
+            style.picked = saved_view.picked;
+        }
         let mut forms = vec!["pdf"];
         if view == View::Bars {
             forms.extend(["xlsx", "svg", "png", "json", "csv", "xml"])
