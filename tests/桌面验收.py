@@ -48,7 +48,9 @@ def window(exe,out,project):
     for label,args in [('验收工程',['--inspect',project]),('窄屏',['--inspect','--narrow',project]),('万项',['--stress',synthetic])]:
         d=launch(exe,out/label,args,label=='验收工程')
         pages=d['screens']
-        assert len(pages)==11 and len({r['view'] for r in pages[:5]})==5
+        assert len(pages)==17 and len({r['view'] for r in pages[:5]})==5
+        count=10000 if label=='万项' else 232
+        assert pages[2]['slope']==dict(group='task',mode='auto',available=count,lines=100 if label=='万项' else 16)
         # 验收工程第一项 P01 有 12 天总时差。万项压力工程为串行，首项无时差。
         assert pages[6]['duration']==pages[0]['duration']+int(label=='万项') and pages[7]['finish']==pages[0]['finish']
         assert pages[0]['rows']<25
