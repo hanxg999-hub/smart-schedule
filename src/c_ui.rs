@@ -18,7 +18,7 @@ pub fn configure(ctx: &Context) {
     ctx.set_fonts(fonts);
     ctx.set_theme(Theme::Light);
     ctx.style_mut(|st| {
-        st.animation_time = 0.045;
+        st.animation_time = 0.12;
         st.spacing.item_spacing = vec2(8., 7.);
         st.spacing.button_padding = vec2(12., 6.);
         st.spacing.interact_size.y = 30.;
@@ -34,28 +34,38 @@ pub fn configure(ctx: &Context) {
             st.text_styles.insert(k, FontId::proportional(n));
         }
         let v = &mut st.visuals;
-        v.window_fill = WHITE;
+        v.window_fill = rgb(0xfafdff);
+        v.window_corner_radius = CornerRadius::same(16);
+        v.menu_corner_radius = CornerRadius::same(13);
+        v.popup_shadow = epaint::Shadow {
+            offset: [0, 5],
+            blur: 20,
+            spread: 0,
+            color: crate::glass::tint(NAVY, 44),
+        };
+        v.window_shadow = v.popup_shadow;
+        v.override_text_color = None;
         v.window_stroke = Stroke::new(1.0_f32, LINE);
         v.panel_fill = PAPER;
         v.extreme_bg_color = WHITE;
         v.faint_bg_color = PAPER;
-        v.selection.bg_fill = rgb(0xc2ebe7);
-        v.selection.stroke = Stroke::new(1.3_f32, TEAL);
+        v.selection.bg_fill = rgb(0xcde6ff);
+        v.selection.stroke = Stroke::new(1.3_f32, crate::glass::DEEP);
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, INK);
         v.widgets.inactive.weak_bg_fill = WHITE;
         v.widgets.inactive.bg_fill = rgb(0xdde8ef);
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, rgb(0xcbd9e4));
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, rgb(0xd3e1ef));
         v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, INK);
         for w in [
             &mut v.widgets.hovered,
             &mut v.widgets.active,
             &mut v.widgets.open,
         ] {
-            w.fg_stroke = Stroke::new(1.4_f32, TEAL);
-            w.weak_bg_fill = SELECT;
-            w.bg_fill = rgb(0xc6ebe6);
-            w.bg_stroke = Stroke::new(1.0_f32, SEA);
+            w.fg_stroke = Stroke::new(1.4_f32, crate::glass::DEEP);
+            w.weak_bg_fill = rgb(0xe5f2ff);
+            w.bg_fill = rgb(0xc6e3ff);
+            w.bg_stroke = Stroke::new(1.0_f32, rgb(0x87bcf0));
             w.expansion = 0.;
         }
         for w in [
@@ -64,17 +74,39 @@ pub fn configure(ctx: &Context) {
             &mut v.widgets.active,
             &mut v.widgets.open,
         ] {
-            w.corner_radius = CornerRadius::same(5)
+            w.corner_radius = CornerRadius::same(10)
         }
     });
 }
 use std::sync::Arc;
 pub fn mark(p: &Painter, o: Pos2) {
-    let mut c = Ink::Screen(p.clone(), o);
-    c.rect(0., 0., 34., 34., 8., rgb(0x04a39c));
-    for (i, (x, w)) in [(6., 13.), (11., 17.), (17., 11.)].into_iter().enumerate() {
-        c.rect(x, 7. + i as f32 * 8., w, 4., 2., WHITE)
-    }
+    let r = Rect::from_min_size(o, vec2(34., 34.));
+    p.add(
+        epaint::RectShape::filled(r.translate(vec2(0., 2.)), 10., crate::glass::tint(BLUE, 63))
+            .with_blur_width(6.),
+    );
+    let key = Id::new("schedule-logo");
+    let id = p
+        .ctx()
+        .data(|d| d.get_temp::<TextureHandle>(key))
+        .unwrap_or_else(|| {
+            let tex = p.ctx().load_texture(
+                "进度计划",
+                ColorImage::from_rgba_unmultiplied(
+                    [64, 64],
+                    include_bytes!(concat!(env!("OUT_DIR"), "/app.rgba")),
+                ),
+                TextureOptions::LINEAR,
+            );
+            p.ctx().data_mut(|d| d.insert_temp(key, tex.clone()));
+            tex
+        });
+    p.image(
+        id.id(),
+        r,
+        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        WHITE,
+    );
 }
 pub fn icon(p: &Painter, o: Pos2, v: View, col: Color32) {
     let mut a = Ink::Screen(p.clone(), o);
@@ -118,7 +150,8 @@ pub fn icon(p: &Painter, o: Pos2, v: View, col: Color32) {
 pub fn primary(ui: &mut Ui, t: &str) -> bool {
     ui.add(
         Button::new(RichText::new(t).color(WHITE))
-            .fill(TEAL)
+            .fill(crate::glass::ACCENT)
+            .corner_radius(16)
             .stroke(Stroke::NONE)
             .min_size(vec2(86., 32.)),
     )
@@ -129,31 +162,6 @@ pub fn subtle(ui: &mut Ui, t: &str) -> bool {
     ui.add(Button::new(RichText::new(t).color(MUTED)).frame(false))
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked()
-}
-pub fn dark(ui: &mut Ui, t: &str, fill: Color32) -> bool {
-    let w = t
-        .chars()
-        .map(|x| if x.is_ascii() { 7.6 } else { 14.5 })
-        .sum::<f32>()
-        + 24.;
-    let (r, res) = ui.allocate_exact_size(vec2(w, 33.), Sense::click());
-    ui.painter().rect_filled(
-        r,
-        5.,
-        if res.hovered() {
-            if fill == TEAL { SEA } else { rgb(0x31546a) }
-        } else {
-            fill
-        },
-    );
-    ui.painter().text(
-        r.center(),
-        Align2::CENTER_CENTER,
-        t,
-        FontId::proportional(14.),
-        WHITE,
-    );
-    res.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 pub fn choice(
     ui: &mut Ui,

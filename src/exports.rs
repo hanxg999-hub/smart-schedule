@@ -1,5 +1,5 @@
 //! 按界面快照生成可编辑进度附表，同时写入 Excel 公式和非计算型查看器使用的缓存。
-use crate::Result;
+use crate::{Result, mobilization::Plan as ResourcePlan};
 use chrono::{Datelike, NaiveDate};
 use lantu::{
     cpm::Calendar,
@@ -983,6 +983,7 @@ fn resource_peaks(ws: &mut Worksheet, tasks: &[V]) -> Result<()> {
 #[derive(Default)]
 struct Workload {
     cap: u32,
+    standby: i128,
     events: BTreeMap<usize, i64>,
 }
 
@@ -1022,16 +1023,19 @@ fn load_summary(
     setup(
         ws,
         "投入上限与均衡复核",
-        &[11, 27, 11, 11, 16, 12, 11, 16, 16, 12, 14, 14, 10],
+        &[11, 27, 11, 11, 16, 12, 11, 16, 16, 12, 14, 14, 10, 14],
         (2, 2),
     )?;
-    let notice = Format::new().set_font_color(0x155e66).set_bold();
+    let notice = Format::new()
+        .set_font_color(0x155e66)
+        .set_bold()
+        .set_text_wrap();
     let mode = if balanced { "开启" } else { "关闭" };
     ws.merge_range(
-        0, 0, 0, 12,
-        &format!("资源均衡{mode}。按当前计划统计，非现场实绩。手动上限留空表示未设限。投入空闲＝首末投入工作日跨度 × 实际峰值 − 累计占用。"),
+        0, 0, 0, 13,
+        &format!("资源均衡{mode}。按当前计划统计，非现场实绩。手动上限留空表示未设限。投入空闲＝首末投入工作日跨度 × 实际峰值 − 累计占用。\n类别空闲按同时投入峰值计算，待命按各同名批次的短空档汇总。两者口径不同，请按资源名称逐项核对。"),
         &notice,
-    )?;
+    )?.set_row_height(0, 36)?;
     header(
         ws,
         1,
@@ -1049,6 +1053,7 @@ fn load_summary(
             "累计占用",
             "投入空闲",
             "累计单位",
+            "分项待命合计",
         ],
     )?;
     let warning = Format::new().set_num_format("[Red][>0]0;0");
@@ -1071,11 +1076,7 @@ fn load_summary(
                 over += b - a;
             }
         }
-        let unit = match kind.as_str() {
-            "班组" => "组日",
-            "人员" => "人日",
-            _ => "台日",
-        };
+        let unit = resource_unit(kind);
         let label = if name.is_empty() {
             "类别合计"
         } else {
@@ -1086,7 +1087,8 @@ fn load_summary(
             .write_number(row, 3, peak as f64)?
             .write_number(row, 9, (end - first) as f64)?
             .write_number(row, 10, used as f64)?
-            .write_string(row, 12, unit)?;
+            .write_string(row, 12, unit)?
+            .write_number(row, 13, load.standby as f64)?;
         if peak > 0 {
             put_date(ws, row, 4, days[peak_day])?;
             put_date(ws, row, 7, days[first])?;
@@ -1104,13 +1106,16 @@ fn load_summary(
                 .write_number_with_format(row, 6, over as f64, &warning)?;
         }
         let idle = (end - first) as i128 * i128::from(peak) - used;
+        if !name.is_empty() && load.standby > idle {
+            return Err(format!("{kind}「{name}」待命量超过空闲量，请复核批次衔接").into());
+        }
         ws.write_formula(
             row,
             11,
             Formula::new(format!("=D{n}*J{n}-K{n}")).set_result(idle.to_string()),
         )?;
     }
-    ws.autofilter(1, 0, rows.len() as u32 + 1, 12)?;
+    ws.autofilter(1, 0, rows.len() as u32 + 1, 13)?;
     Ok(())
 }
 
@@ -1233,12 +1238,577 @@ fn load_calendar(wb: &mut Workbook, rows: &[LoadRow], days: &[NaiveDate]) -> Res
     Ok(())
 }
 
+// 使用 Excel 原生行大纲，汇总在上，缺少单体时工作行直接归入施工区域。
+fn outline_schedule(wb: &mut Workbook, tasks: &[V]) -> Result<()> {
+    use crate::{
+        mobilization::parts,
+        plan::{s, value},
+    };
+    let mut areas = BTreeMap::<&str, Vec<usize>>::new();
+    let mut buildings = std::collections::BTreeSet::new();
+    for (i, task) in tasks.iter().enumerate() {
+        let (area, building) = parts(task);
+        areas.entry(area).or_default().push(i);
+        if !building.is_empty() {
+            buildings.insert((area, building));
+        }
+    }
+    if buildings.is_empty() && areas.len() == 1 && areas.contains_key("") {
+        return Ok(());
+    }
+    if 2 + tasks.len() + areas.len() + buildings.len() > 1_048_576 {
+        return Err("分级进度计划超过 Excel 行数上限".into());
+    }
+    let ws = wb.add_worksheet();
+    setup(
+        ws,
+        "分级进度计划",
+        &[45, 14, 15, 12, 12, 16, 16, 25, 26, 10, 12, 12],
+        (2, 1),
+    )?;
+    ws.group_symbols_above(true);
+    ws.merge_range(
+        0, 0, 0, 11,
+        "使用左侧大纲展开或折叠区域、单体。汇总工期按最早开始至最晚完成的工作日跨度计算，完成率按工期加权。无单体的工作直接归入区域。",
+        &Format::new().set_font_color(0x155e66),
+    )?.set_row_height(0, 24)?;
+    header(
+        ws,
+        1,
+        &[
+            "工作名称",
+            "层级",
+            "工作编号",
+            "WBS",
+            "工期（工作日）",
+            "计划开始",
+            "计划完成",
+            "施工区域",
+            "施工单体",
+            "工作数",
+            "关键工作数",
+            "完成率",
+        ],
+    )?;
+    let area_fmt = Format::new()
+        .set_bold()
+        .set_font_color(0x10484e)
+        .set_background_color(0xc8e8e7);
+    let sub_fmt = Format::new()
+        .set_bold()
+        .set_font_color(0x23435d)
+        .set_background_color(0xe4eff6);
+    let percent = Format::new().set_num_format("0.0%");
+    let summary =
+        |ws: &mut Worksheet, row: u32, area: &str, building: &str, rows: &[usize]| -> Result<()> {
+            let (mut begin, mut end) = (i64::MAX, 0);
+            let (mut critical, mut weight, mut done) = (0_u32, 0_i64, 0.);
+            let (mut start, mut finish) = (NaiveDate::MAX, NaiveDate::MIN);
+            for &i in rows {
+                let t = &tasks[i];
+                begin = begin.min(value(&t["es"]));
+                end = end.max(value(&t["ef"]));
+                start = start.min(date_value(&t["start"])?);
+                finish = finish.max(date_value(&t["finish"])?);
+                critical += u32::from(t["critical"] == true);
+                let d = value(&t["duration"]);
+                weight += d;
+                done += d as f64 * numeric(&t["progress"]).unwrap_or_default();
+            }
+            let (name, kind, fmt) = if building.is_empty() {
+                (area, "施工区域", &area_fmt)
+            } else {
+                (building, "施工单体", &sub_fmt)
+            };
+            ws.set_row_format(row, fmt)?
+                .write_string_with_format(
+                    row,
+                    0,
+                    name,
+                    &fmt.clone().set_indent(u8::from(!building.is_empty())),
+                )?
+                .write_string(row, 1, kind)?
+                .write_number(row, 4, (end - begin) as f64)?
+                .write_string(row, 7, area)?
+                .write_string(row, 8, building)?
+                .write_number(row, 9, rows.len() as f64)?
+                .write_number(row, 10, critical)?;
+            put_date(ws, row, 5, start)?;
+            put_date(ws, row, 6, finish)?;
+            if weight > 0 {
+                ws.write_number_with_format(row, 11, done / weight as f64 / 100., &percent)?;
+            }
+            Ok(())
+        };
+    let start_key = |ids: &[usize]| ids.iter().map(|&i| (value(&tasks[i]["es"]), i)).min();
+    let mut areas: Vec<_> = areas.into_iter().collect();
+    areas.sort_by_key(|(_, ids)| start_key(ids));
+    let mut row = 2;
+    for (area, ids) in areas {
+        let area = if area.is_empty() { "未分区" } else { area };
+        summary(ws, row, area, "", &ids)?;
+        row += 1;
+        let first_child = row;
+        let mut sub = BTreeMap::<&str, Vec<usize>>::new();
+        for i in ids {
+            sub.entry(parts(&tasks[i]).1).or_default().push(i);
+        }
+        let mut sub: Vec<_> = sub.into_iter().collect();
+        sub.sort_by_key(|(_, ids)| start_key(ids));
+        for (building, rows) in sub {
+            let has_building = !building.is_empty();
+            if has_building {
+                summary(ws, row, area, building, &rows)?;
+                row += 1;
+            }
+            let first_work = row;
+            let indent = Format::new().set_indent(if has_building { 2 } else { 1 });
+            for i in rows {
+                let t = &tasks[i];
+                let duration = value(&t["duration"]);
+                ws.write_string_with_format(row, 0, s(&t["name"]), &indent)?
+                    .write_string(row, 1, if duration == 0 { "里程碑" } else { "工作" })?
+                    .write_string(row, 2, s(&t["id"]))?
+                    .write_string(row, 3, text(&t["wbs"]))?
+                    .write_number(row, 4, duration as f64)?
+                    .write_string(row, 7, area)?
+                    .write_string(row, 8, building)?
+                    .write_number(row, 9, 1)?
+                    .write_number(row, 10, u32::from(t["critical"] == true))?
+                    .write_number_with_format(
+                        row,
+                        11,
+                        numeric(&t["progress"]).unwrap_or_default() / 100.,
+                        &percent,
+                    )?;
+                put_date(ws, row, 5, date_value(&t["start"])?)?;
+                put_date(ws, row, 6, date_value(&t["finish"])?)?;
+                row += 1;
+            }
+            if has_building {
+                ws.group_rows(first_work, row - 1)?;
+            }
+        }
+        ws.group_rows(first_child, row - 1)?;
+    }
+    Ok(())
+}
+
+// 按原始层级分组，不把同名但分属不同区域的单体合并。
+fn workface_summary(wb: &mut Workbook, tasks: &[V]) -> Result<()> {
+    use crate::plan::{s, value};
+    let mut groups = BTreeMap::<_, Vec<&V>>::new();
+    for task in tasks {
+        let (area, building) = crate::mobilization::parts(task);
+        let key = (area, building, s(&task["group"]).trim());
+        groups.entry(key).or_default().push(task);
+    }
+    if groups.len() == 1 && groups.contains_key(&("", "", "")) {
+        return Ok(());
+    }
+    let ws = wb.add_worksheet();
+    setup(
+        ws,
+        "区域单体工作面",
+        &[24, 25, 29, 35, 10, 10, 16, 16, 13, 12, 14, 13, 48],
+        (2, 3),
+    )?;
+    ws.merge_range(
+        0, 0, 0, 12,
+        "按原区域、单体和分组汇总。缺失的层级留空，工作面沿用原分组。首末投入和累计量仅统计非零工期工作，跨度包含中间的工作日空档。",
+        &Format::new().set_font_color(0x155e66),
+    )?;
+    header(
+        ws,
+        1,
+        &[
+            "施工区域",
+            "施工单体",
+            "原施工分组",
+            "工作面",
+            "工作数",
+            "里程碑数",
+            "首次开工",
+            "末次完成",
+            "跨度（工作日）",
+            "班组（组日）",
+            "人员（人日）",
+            "机械（台日）",
+            "关联工作编号",
+        ],
+    )?;
+    let last_row = groups.len() as u32 + 1;
+    for (i, ((area, building, group), entries)) in groups.into_iter().enumerate() {
+        let row = i as u32 + 2;
+        let mut work = 0;
+        let mut totals = [0_i128; 3];
+        let (mut first, mut last) = (None, None);
+        for task in &entries {
+            let (a, b) = (value(&task["es"]), value(&task["ef"]));
+            if a >= b {
+                continue;
+            }
+            work += 1;
+            if first.is_none_or(|(day, _)| day > a) {
+                first = Some((a, date_value(&task["start"])?));
+            }
+            if last.is_none_or(|(day, _)| day < b) {
+                last = Some((b, date_value(&task["finish"])?));
+            }
+            for r in task["resources"].as_array().into_iter().flatten() {
+                let j = match s(&r["kind"]) {
+                    "班组" => 0,
+                    "人员" => 1,
+                    "机械" => 2,
+                    _ => continue,
+                };
+                let qty = value(&r["demand"]);
+                if (1..=i64::from(u32::MAX)).contains(&qty) && !s(&r["name"]).trim().is_empty() {
+                    totals[j] += i128::from(b - a) * i128::from(qty);
+                }
+            }
+        }
+        let mut ids = String::new();
+        for t in &entries {
+            let id = s(&t["id"]);
+            if ids.len() + id.len() > 32000 {
+                ids.push_str("…详见计划表");
+                break;
+            }
+            if !ids.is_empty() {
+                ids.push('、');
+            }
+            ids.push_str(id);
+        }
+        ws.write_string(row, 0, area)?
+            .write_string(row, 1, building)?
+            .write_string(row, 2, group)?
+            .write_string(row, 3, crate::mobilization::zone(entries[0]))?
+            .write_number(row, 4, work as f64)?
+            .write_number(row, 5, (entries.len() - work) as f64)?
+            .write_string(row, 12, ids)?;
+        if let (Some((a, from)), Some((b, to))) = (first, last) {
+            put_date(ws, row, 6, from)?;
+            put_date(ws, row, 7, to)?;
+            ws.write_number(row, 8, (b - a) as f64)?;
+        }
+        for (j, total) in totals.iter().enumerate() {
+            ws.write_number(row, 9 + j as u16, *total as f64)?;
+        }
+    }
+    ws.autofilter(1, 0, last_row, 12)?;
+    Ok(())
+}
+
+fn transfer_schedule(ws: &mut Worksheet, plan: &ResourcePlan) -> Result<()> {
+    use crate::mobilization::STANDBY_DAYS;
+    if plan.moves.len() > 1_048_576 - 2 {
+        return Err("资源批次超过 Excel 单表行数上限，请按工作面分批导出".into());
+    }
+    setup(
+        ws,
+        "进退场与转场计划",
+        &[
+            10, 24, 10, 10, 11, 16, 16, 16, 31, 13, 36, 31, 13, 10, 11, 11, 12, 12, 10, 16, 10,
+        ],
+        (2, 4),
+    )?;
+    ws.merge_range(
+        0, 0, 0, 20,
+        &format!("按排程推算，非现场实绩。同名资源优先同工作面复用，部分转拨另分批次。间隔不超过 {STANDBY_DAYS} 个工作日按待命，超过则退场后再进。转场按首次投入日衔接，运输、安拆及调试时间须另核。"),
+        &Format::new().set_font_color(0x155e66).set_bold(),
+    )?.set_row_height(0, 24)?;
+    header(
+        ws,
+        1,
+        &[
+            "类别",
+            "资源名称",
+            "批次",
+            "数量",
+            "安排",
+            "建议进场",
+            "首次投入",
+            "末次投入",
+            "工作面",
+            "工作编号",
+            "关联工序",
+            "前工作面",
+            "前工作编号",
+            "前批次",
+            "空档工作日",
+            "作业工作日",
+            "本段占用",
+            "衔接待命",
+            "退场数量",
+            "建议退场",
+            "累计单位",
+        ],
+    )?;
+    for (i, m) in plan.moves.iter().enumerate() {
+        let row = i as u32 + 2;
+        let n = row + 1;
+        ws.write_string(row, 0, &m.kind)?
+            .write_string(row, 1, &m.name)?
+            .write_number(row, 2, m.batch as f64)?
+            .write_number(row, 3, m.qty as f64)?
+            .write_string(row, 4, m.action)?
+            .write_string(row, 8, &m.zone)?
+            .write_string(row, 9, &m.id)?
+            .write_string(row, 10, &m.task)?
+            .write_string(row, 11, &m.from)?
+            .write_string(row, 12, &m.from_id)?
+            .write_number(row, 15, (m.end - m.start) as f64)?
+            .write_formula(
+                row,
+                16,
+                Formula::new(format!("=D{n}*P{n}")).set_result(m.occupied().to_string()),
+            )?
+            .write_formula(
+                row,
+                17,
+                Formula::new(format!("=IF(O{n}<={STANDBY_DAYS},D{n}*O{n},0)"))
+                    .set_result(m.standby().to_string()),
+            )?
+            .write_number(row, 18, m.depart as f64)?
+            .write_string(row, 20, resource_unit(&m.kind))?;
+        if m.from_batch != 0 {
+            ws.write_number(row, 13, m.from_batch as f64)?
+                .write_number(row, 14, m.gap as f64)?;
+        }
+        if matches!(m.action, "进场" | "再进场") {
+            put_date(ws, row, 5, plan.days[m.start])?;
+        }
+        put_date(ws, row, 6, plan.days[m.start])?;
+        put_date(ws, row, 7, plan.days[m.end - 1])?;
+        if m.exit {
+            put_date(ws, row, 19, plan.days[m.end - 1])?;
+        }
+    }
+    ws.autofilter(1, 0, plan.moves.len() as u32 + 1, 20)?;
+    Ok(())
+}
+
+fn resource_unit(kind: &str) -> &'static str {
+    match kind {
+        "班组" => "组日",
+        "人员" => "人日",
+        _ => "台日",
+    }
+}
+
+fn investment_charts(
+    wb: &mut Workbook,
+    plan: &ResourcePlan,
+    caps: &crate::limits::Caps,
+) -> Result<()> {
+    use crate::limits::normalize;
+    use rust_xlsxwriter::{ChartLine, ChartLineDashType, ChartMarker, ChartMarkerType};
+    const DATA: &str = "投入曲线数据";
+    const CHARTS: &str = "资源投入曲线";
+    // 只展开有实际投入的限额曲线。每项限额的全部日负荷另见工作日负荷或分段表。
+    let mut standby = BTreeMap::new();
+    for m in &plan.moves {
+        for name in [String::new(), normalize(&m.name)] {
+            *standby.entry((m.kind.clone(), name)).or_insert(0_i128) += i128::from(m.standby());
+        }
+    }
+    let mut choices = vec![
+        ("人员".to_owned(), String::new()),
+        ("机械".to_owned(), String::new()),
+        ("班组".to_owned(), String::new()),
+    ];
+    let mut named: Vec<_> = caps
+        .keys()
+        .filter(|key| !key.1.is_empty() && standby.contains_key(*key))
+        .collect();
+    named.sort_by_key(|(kind, name)| (kind != "机械", !name.contains("旋挖")));
+    let max_named = (250_000 / plan.days.len()).clamp(1, 5);
+    choices.extend(named.into_iter().take(max_named).cloned());
+
+    let mut data = vec!["工作日".to_owned(), "日期".to_owned()];
+    let mut series = Vec::new();
+    for (kind, name) in &choices {
+        let key = (kind.clone(), name.clone());
+        let label = if name.is_empty() {
+            format!("{kind}合计")
+        } else {
+            format!("{kind} · {name}")
+        };
+        let col = data.len() as u16;
+        let limit = caps.get(&key).copied();
+        data.push(label.clone());
+        if limit.is_some() {
+            data.push(format!("{label} 上限"));
+        }
+        series.push((col, label, limit, plan.daily(kind, name)));
+    }
+    let ws = wb.add_worksheet();
+    let mut widths = vec![19; data.len()];
+    widths[0] = 10;
+    setup(ws, DATA, &widths, (1, 2))?;
+    header(ws, 0, &data.iter().map(String::as_str).collect::<Vec<_>>())?;
+    for (i, &date) in plan.days.iter().enumerate() {
+        ws.write_number(i as u32 + 1, 0, (i + 1) as f64)?;
+        put_date(ws, i as u32 + 1, 1, date)?;
+    }
+    for (i, (col, _, cap, values)) in series.iter().enumerate() {
+        let cap_formula = cap.map(|limit| {
+            Formula::new(format!("='{CHARTS}'!$D${}", i + 3)).set_result(limit.to_string())
+        });
+        for (day, &v) in values.iter().enumerate() {
+            let row = day as u32 + 1;
+            ws.write_number(row, *col, v as f64)?;
+            if let Some(f) = &cap_formula {
+                ws.write_formula(row, col + 1, f.clone())?;
+            }
+        }
+    }
+    let ws = wb.add_worksheet();
+    setup(ws, CHARTS, &[12, 27, 12, 12, 13, 17, 16, 14, 11], (2, 0))?;
+    ws.merge_range(
+        0, 0, 0, 8,
+        &format!("按排程工作日绘制，非现场实绩。曲线仅计作业投入，待命另列。除三类合计，最多显示 {max_named} 项有投入的手动限额资源，优先列机械。\n红色虚线为手动上限。曲线引用“投入曲线数据”，其他限额资源详见负荷表。修改配置后请重新排程导出。"),
+        &Format::new().set_text_wrap().set_font_color(0x155e66),
+    )?.set_row_height(0, 44)?;
+    header(
+        ws,
+        1,
+        &[
+            "类别",
+            "资源名称",
+            "投入峰值",
+            "手动上限",
+            "峰值超限量",
+            "首次峰值日期",
+            "累计作业",
+            "累计待命",
+            "累计单位",
+        ],
+    )?;
+    let mut anchor = choices.len() as u32 + 3;
+    for (i, (col, label, cap, values)) in series.iter().enumerate() {
+        let (kind, name) = &choices[i];
+        let row = i as u32 + 2;
+        let n = row + 1;
+        let peak = values.iter().copied().max().unwrap_or_default();
+        let used: i128 = values.iter().map(|&v| i128::from(v)).sum();
+        let wait = standby.get(&choices[i]).copied().unwrap_or_default();
+        let letter = column_number_to_name(*col);
+        let range = format!("'{DATA}'!${letter}$2:${letter}${}", values.len() + 1);
+        let caption = if name.is_empty() {
+            "类别合计"
+        } else {
+            name
+        };
+        ws.write_string(row, 0, kind)?
+            .write_string(row, 1, caption)?
+            .write_formula(
+                row,
+                2,
+                Formula::new(format!("=MAX({range})")).set_result(peak.to_string()),
+            )?
+            .write_formula(
+                row,
+                6,
+                Formula::new(format!("=SUM({range})")).set_result(used.to_string()),
+            )?
+            .write_number(row, 7, wait as f64)?
+            .write_string(row, 8, resource_unit(kind))?;
+        if let Some(limit) = cap {
+            let excess = (peak - i64::from(*limit)).max(0);
+            ws.write_number(row, 3, *limit)?.write_formula(
+                row,
+                4,
+                Formula::new(format!("=MAX(0,C{n}-D{n})")).set_result(excess.to_string()),
+            )?;
+        }
+        if peak > 0 {
+            let at = values.iter().position(|&x| x == peak).unwrap();
+            put_date(ws, row, 5, plan.days[at])?;
+        }
+        let (unit, color) = match kind.as_str() {
+            "人员" => ("人", 0x166a88),
+            "机械" => ("台", 0x128676),
+            _ => ("组", 0x725191),
+        };
+        // 单系列分段，超长工期仍保留每个工作日，不对峰值抽样。
+        for lo in (0..values.len()).step_by(30000) {
+            let hi = (lo + 30000).min(values.len());
+            let (first, last) = (lo as u32 + 1, hi as u32);
+            let mut chart = Chart::new(ChartType::Line);
+            let title = format!(
+                "{label}（{unit}） · {} 至 {}",
+                plan.days[lo],
+                plan.days[hi - 1]
+            );
+            chart.title().set_name(title.as_str());
+            chart.set_width(880).set_height(290);
+            chart
+                .x_axis()
+                .set_num_format("yy-mm-dd")
+                .set_label_interval((hi - lo).div_ceil(9) as u16);
+            chart.y_axis().set_min(0).set_name(unit);
+            let curve = chart
+                .add_series()
+                .set_name("计划投入")
+                .set_categories((DATA, first, 1, last, 1))
+                .set_values((DATA, first, *col, last, *col))
+                .set_format(ChartLine::new().set_width(1.75).set_color(color));
+            if hi - lo == 1 {
+                curve.set_marker(
+                    ChartMarker::new()
+                        .set_type(ChartMarkerType::Circle)
+                        .set_size(6),
+                );
+            }
+            if cap.is_some() {
+                let cap_line = chart
+                    .add_series()
+                    .set_name("手动上限")
+                    .set_categories((DATA, first, 1, last, 1))
+                    .set_values((DATA, first, col + 1, last, col + 1))
+                    .set_format(
+                        ChartLine::new()
+                            .set_color(0xbd433d)
+                            .set_dash_type(ChartLineDashType::Dash),
+                    );
+                if hi - lo == 1 {
+                    cap_line.set_marker(
+                        ChartMarker::new()
+                            .set_type(ChartMarkerType::Square)
+                            .set_size(6),
+                    );
+                }
+            }
+            ws.insert_chart(anchor, 0, &chart)?;
+            anchor += 16;
+        }
+    }
+    Ok(())
+}
+
 fn resource_loads(wb: &mut Workbook, p: &V, tasks: &[V]) -> Result<()> {
     use crate::limits::{normalize, read};
-    use crate::plan::{s, value};
     const KINDS: [&str; 3] = ["班组", "人员", "机械"];
     let caps = read(p);
     let balanced = p["resourceBalance"] == true;
+    workface_summary(wb, tasks)?;
+    if caps.is_empty()
+        && !balanced
+        && !tasks.iter().any(|t| {
+            t["resources"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
+    {
+        return Ok(());
+    }
+    let plan = crate::mobilization::build(p)?;
+    if !plan.moves.is_empty() {
+        investment_charts(wb, &plan, &caps)?;
+        transfer_schedule(wb.add_worksheet(), &plan)?;
+    }
     if caps.is_empty() && !balanced {
         return Ok(());
     }
@@ -1253,43 +1823,21 @@ fn resource_loads(wb: &mut Workbook, p: &V, tasks: &[V]) -> Result<()> {
             (key, total)
         })
         .into();
-    let first = date_value(&p["start"])?;
-    let last = date_value(&p["finish"])?;
-    let calendar = Calendar::new(&p["calendar"], first)?;
-    let days: Vec<_> = first
-        .iter_days()
-        .take_while(|&d| d <= last)
-        .filter(|&d| calendar.works(d))
-        .take(int(p, "duration")? as usize)
-        .collect();
-    for task in tasks {
-        let (a, b) = (int(task, "es")? as usize, int(task, "ef")? as usize);
-        if a >= b {
+    for m in &plan.moves {
+        let Some(i) = KINDS.iter().position(|&k| k == m.kind) else {
             continue;
-        }
-        if b > days.len() {
-            return Err("资源占用超出计划工作日，请重新排程".into());
-        }
-        for item in task["resources"].as_array().into_iter().flatten() {
-            let kind = s(&item["kind"]);
-            let Some(i) = KINDS.iter().position(|&k| k == kind) else {
-                continue;
-            };
-            let demand = value(&item["demand"]);
-            let name = normalize(s(&item["name"]));
-            if !(1..=i64::from(u32::MAX)).contains(&demand) || name.is_empty() {
-                continue;
-            }
-            rows[i].1.add(a, b, demand);
-            lines
-                .entry((kind.to_owned(), name))
-                .or_default()
-                .add(a, b, demand);
+        };
+        let by_name = lines
+            .entry((m.kind.clone(), normalize(&m.name)))
+            .or_default();
+        for line in [&mut rows[i].1, by_name] {
+            line.add(m.start, m.end, m.qty);
+            line.standby += i128::from(m.standby());
         }
     }
     rows.extend(lines);
-    load_summary(wb.add_worksheet(), &rows, &days, balanced)?;
-    load_calendar(wb, &rows, &days)
+    load_summary(wb.add_worksheet(), &rows, &plan.days, balanced)?;
+    load_calendar(wb, &rows, &plan.days)
 }
 
 pub fn xlsx(p: &V) -> Result<Vec<u8>> {
@@ -1532,6 +2080,7 @@ pub fn xlsx(p: &V) -> Result<Vec<u8>> {
         resource_review(wb.add_worksheet(), tasks)?;
         resource_peaks(wb.add_worksheet(), tasks)?;
     }
+    outline_schedule(&mut wb, tasks)?;
     resource_loads(&mut wb, p, tasks)?;
     Ok(wb.save_to_buffer()?)
 }
@@ -1725,4 +2274,146 @@ fn large_workbook_loads_keep_exact_workday_ranges() {
     assert_eq!(by_range[(501, 4)].as_f64(), Some(2.));
     assert_eq!(by_range[(501, 5)].as_f64(), Some(3.));
     assert_eq!(by_range[(501, 7)].as_f64(), Some(2.));
+}
+
+#[test]
+fn workbook_transfer_batches_and_native_charts() {
+    use calamine::{DataType, Reader, Xlsx};
+    use serde_json::json;
+    use std::io::{Cursor, Read};
+
+    let task =
+        |id: &str, building: &str, start: &str, finish: &str, es: usize, ef: usize, qty: u32| {
+            json!({
+                "id":id, "name":"钻孔", "start":start, "finish":finish,
+                "es":es, "ef":ef, "ls":es, "lf":ef, "duration":ef-es, "freeFloat":0,
+                "source":{"siteArea":"北区","siteBuilding":building},
+                "resources":[
+                    {"kind":"机械","name":"旋挖钻机","demand":qty,"limit":2},
+                    {"kind":"人员","name":"机手","demand":qty*2,"limit":4}
+                ]
+            })
+        };
+    let p = json!({
+        "start":"2027-01-01", "finish":"2027-01-08", "duration":5,
+        "calendar":{"weekends":true,"holidays":["2027-01-04"]},
+        "tasks":[
+            task("A","1号楼","2027-01-01","2027-01-05",0,2,2),
+            task("B","2号楼","2027-01-08","2027-01-08",4,5,1)
+        ],
+        "resourceCaps":[{"kind":"机械","name":"旋挖钻机","limit":1}]
+    });
+    let bytes = xlsx(&p).unwrap();
+    let mut wb = Xlsx::new(Cursor::new(&bytes)).unwrap();
+    let zones = wb.worksheet_range("区域单体工作面").unwrap();
+    assert_eq!(zones[(2, 0)].get_string(), Some("北区"));
+    assert_eq!(zones[(2, 1)].get_string(), Some("1号楼"));
+    assert_eq!(zones[(2, 10)].as_f64(), Some(8.));
+    assert_eq!(zones[(2, 11)].as_f64(), Some(4.));
+
+    let transfers = wb.worksheet_range("进退场与转场计划").unwrap();
+    let find = |id: &str| {
+        transfers
+            .rows()
+            .find(|row| row[0].get_string() == Some("机械") && row[9].get_string() == Some(id))
+            .unwrap()
+    };
+    let a = find("A");
+    let b = find("B");
+    assert_eq!(a[18].as_f64(), Some(1.));
+    assert_eq!(b[4].get_string(), Some("转场"));
+    assert_eq!(b[11].get_string(), Some("北区 / 1号楼"));
+    assert_eq!(b[13], a[2]);
+    assert_eq!(b[14].as_f64(), Some(2.));
+    assert_eq!(b[17].as_f64(), Some(2.));
+    assert_eq!(b[19], b[7]);
+
+    let summary = wb.worksheet_range("投入上限与均衡复核").unwrap();
+    assert_eq!(summary[(4, 11)].as_f64(), Some(5.));
+    assert_eq!(summary[(4, 13)].as_f64(), Some(2.));
+    let figures = wb.worksheet_range("资源投入曲线").unwrap();
+    assert_eq!(figures[(2, 2)].as_f64(), Some(4.));
+    assert_eq!(figures[(5, 1)].get_string(), Some("旋挖钻机"));
+    for (col, count) in [(2, 2.), (3, 1.), (4, 1.), (6, 5.), (7, 2.)] {
+        assert_eq!(figures[(5, col)].as_f64(), Some(count));
+    }
+    let data = wb.worksheet_range("投入曲线数据").unwrap();
+    assert_eq!(data[(5, 1)], b[6]);
+    assert_eq!(data[(3, 5)].as_f64(), Some(0.));
+    assert_eq!(data[(3, 6)].as_f64(), Some(1.));
+    let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let mut plotted = 0;
+    let mut limit_line = false;
+    for i in 0..archive.len() {
+        let mut item = archive.by_index(i).unwrap();
+        if !item.name().starts_with("xl/charts/chart") {
+            continue;
+        }
+        let mut xml = String::new();
+        item.read_to_string(&mut xml).unwrap();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        if doc
+            .descendants()
+            .any(|n| n.tag_name().name() == "lineChart")
+        {
+            assert!(xml.contains("投入曲线数据"));
+            plotted += 1;
+            limit_line |= xml.contains("手动上限") && xml.contains("$G$2:$G$6");
+        }
+    }
+    assert_eq!(plotted, 4);
+    assert!(limit_line);
+}
+
+#[test]
+fn native_outline_handles_missing_and_legacy_levels() {
+    use calamine::{DataType, Reader, Xlsx};
+    use serde_json::json;
+    use std::io::{Cursor, Read};
+    let mut wb = Workbook::new();
+    let mut tasks = json!([
+        {"id":"A","name":"主体","group":"东区 / 主楼","es":0,"ef":3,"duration":3,
+            "start":"2027-01-01","finish":"2027-01-03","progress":60},
+        {"id":"B","name":"道路","group":"东区","es":1,"ef":4,"duration":3,
+            "start":"2027-01-02","finish":"2027-01-04","progress":20},
+        {"id":"C","name":"移交","source":{"siteArea":"西区","siteBuilding":"门房"},
+            "es":4,"ef":4,"duration":0,"start":"2027-01-05","finish":"2027-01-05"}
+    ]);
+    outline_schedule(&mut wb, tasks.as_array().unwrap()).unwrap();
+    let bytes = wb.save_to_buffer().unwrap();
+    let mut file = Xlsx::new(Cursor::new(&bytes)).unwrap();
+    let sheet = file.worksheet_range("分级进度计划").unwrap();
+    assert_eq!(sheet.get_size(), (9, 12));
+    assert_eq!(sheet[(2, 0)].get_string(), Some("东区"));
+    assert_eq!(sheet[(2, 4)].as_f64(), Some(4.));
+    assert_eq!(sheet[(2, 11)].as_f64(), Some(0.4));
+    assert_eq!(sheet[(3, 0)].get_string(), Some("主楼"));
+    assert_eq!(sheet[(4, 2)].get_string(), Some("A"));
+    assert_eq!(sheet[(5, 2)].get_string(), Some("B"));
+    assert_eq!(sheet[(8, 1)].get_string(), Some("里程碑"));
+    let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let mut xml = String::new();
+    archive
+        .by_name("xl/worksheets/sheet1.xml")
+        .unwrap()
+        .read_to_string(&mut xml)
+        .unwrap();
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    assert!(
+        doc.descendants()
+            .any(|n| n.attribute("summaryBelow") == Some("0"))
+    );
+    let levels: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "row")
+        .map(|n| n.attribute("outlineLevel").unwrap_or("0"))
+        .collect();
+    assert_eq!(levels, ["0", "0", "0", "1", "2", "1", "0", "1", "2"]);
+    for row in tasks.as_array_mut().unwrap() {
+        row["group"] = "".into();
+        row["source"] = V::Null;
+    }
+    let mut legacy = Workbook::new();
+    outline_schedule(&mut legacy, tasks.as_array().unwrap()).unwrap();
+    assert!(legacy.worksheets().is_empty());
 }

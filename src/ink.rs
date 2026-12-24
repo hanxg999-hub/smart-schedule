@@ -74,6 +74,17 @@ pub fn fit(s: &str, w: f32, size: f32) -> std::borrow::Cow<'_, str> {
     }
     s.into()
 }
+/// 归并工作完整名称保留在悬浮提示和编辑器中。窄列优先保留末级工序。
+pub fn fit_work(s: &str, w: f32, size: f32) -> std::borrow::Cow<'_, str> {
+    let whole = fit(s, w, size);
+    if matches!(whole, std::borrow::Cow::Owned(_))
+        && let Some((_, task)) = s.rsplit_once(" · ")
+        && !task.trim().is_empty()
+    {
+        return fit(task.trim(), w, size);
+    }
+    whole
+}
 pub enum Ink<'a> {
     Screen(egui::Painter, Pos2),
     Svg(&'a mut String),
@@ -85,7 +96,46 @@ impl Ink<'_> {
         }
         match self {
             Self::Screen(p, o) => {
-                p.rect_filled(Rect::from_min_size(*o + vec2(x, y), vec2(w, h)), r, c);
+                let rect = Rect::from_min_size(*o + vec2(x, y), vec2(w, h));
+                // 仅装饰屏幕表头和工期横条。矢量打印沿用原始配色及宽度。
+                if c == rgb(0xecf2f7) || c == rgb(0xeaf3f8) {
+                    let low = crate::glass::reduced(p.ctx());
+                    p.rect_filled(
+                        rect,
+                        r,
+                        if low {
+                            c
+                        } else {
+                            crate::glass::tint(rgb(0xddebf8), 172)
+                        },
+                    );
+                    p.hline(
+                        rect.x_range(),
+                        rect.top() + 0.5,
+                        Stroke::new(1.0_f32, WHITE),
+                    );
+                    p.hline(
+                        rect.x_range(),
+                        rect.bottom() - 0.5,
+                        Stroke::new(1.0_f32, LINE),
+                    );
+                } else if r >= 2.
+                    && (11.0..=23.).contains(&h)
+                    && w >= 9.
+                    && (c == TEAL || c == RED || c == rgb(0xb1e4df))
+                {
+                    let low = crate::glass::reduced(p.ctx());
+                    p.rect_filled(rect, if low { r } else { 5. }, c);
+                    if !low {
+                        p.hline(
+                            (rect.left() + 3.)..=(rect.right() - 3.),
+                            rect.top() + 1.5,
+                            Stroke::new(1.0_f32, crate::glass::tint(WHITE, 97)),
+                        );
+                    }
+                } else {
+                    p.rect_filled(rect, r, c);
+                }
             }
             Self::Svg(v) => {
                 let _ = write!(

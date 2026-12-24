@@ -4,18 +4,22 @@ use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
+#[path = "boq_site.rs"]
+mod site;
 
 pub type Docs = Vec<(usize, V)>;
-pub const LEVELS: [&str; 6] = [
+pub const LEVELS: [&str; 7] = [
     "按分部",
     "按分项",
     "按工序",
     "逐条保留",
     "按区分项",
     "按区工序",
+    "按区域 / 单体 / 工序",
 ];
 pub const ZONE_PART: usize = 4;
 pub const ZONE_WORK: usize = 5;
+pub const SITE_WORK: usize = 6;
 pub const TYPES: [&str; 6] = ["实体量", "计划项", "章节", "费用", "待核", "汇总"];
 static FEE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"费用|保险费|一切险|责任险|暂列金额|预留金|暂估金额|暂定金额|暂估价合计|规费|税金|增值税|附加税|计日工|安全生产费|措施项目费|管理费|环保费|服务费|差价|价差|调差|运距每增|每增减|综合单价|费率|^利润$|^其他项目费|^暂估价$").unwrap()
@@ -86,6 +90,7 @@ struct GroupKey<'a> {
     title: &'a str,
     unit: String,
     single: usize,
+    site: Option<site::Key<'a>>,
 }
 #[derive(Clone)]
 pub struct Entry {
@@ -103,6 +108,7 @@ pub struct Entry {
     pub path: String,
     pub zone: String,
     pub source_zone: String,
+    pub face: site::Face,
     zone_site: Option<String>,
     pub division: String,
     pub part: String,
@@ -229,17 +235,29 @@ impl Entry {
             &self.work
         }
     }
-    pub fn group(&self, level: usize) -> &str {
-        if level >= ZONE_PART && !self.zone.trim().is_empty() {
-            self.zone.trim()
+    pub fn area(&self, level: usize) -> &str {
+        if level == SITE_WORK {
+            self.face.area.trim()
         } else {
-            self.site(level).trim()
+            self.zone.trim()
+        }
+    }
+    pub fn group(&self, level: usize) -> String {
+        if level == SITE_WORK {
+            self.face.group(self)
+        } else if level >= ZONE_PART && !self.zone.trim().is_empty() {
+            self.zone.trim().to_owned()
+        } else {
+            self.site(level).trim().to_owned()
         }
     }
     pub fn label(&self, level: usize) -> Cow<'_, str> {
         let title = self.title(level).trim();
         if level < ZONE_PART || self.strict || self.individual || title.is_empty() {
             return Cow::Borrowed(title);
+        }
+        if level == SITE_WORK {
+            return Cow::Owned(self.face.label(self, title));
         }
         let group = self.group(level);
         let division = self.site(level).trim();
@@ -269,27 +287,46 @@ impl Entry {
         &docs[self.doc].1["sources"][self.row]
     }
     fn audit(&self, v: &V, level: usize) -> V {
-        json!({"file":v["file"],"sheet":v["sheet"],"row":v["row"],"serial":self.serial,
+        let mut result = json!({"file":v["file"],"sheet":v["sheet"],"row":v["row"],"serial":self.serial,
             "code":self.code,"name":self.name,"unit":self.unit,"quantity":v["quantity"],
             "division":self.site(level),"part":self.part,"work":self.work,"kind":TYPES[self.kind],
             "zone":self.zone.trim(),"sourceZone":self.source_zone,
-            "reason":self.reason,"path":self.path,"rawQuantity":v["rawQuantity"]})
+            "reason":self.reason,"path":self.path,"rawQuantity":v["rawQuantity"]});
+        if level == SITE_WORK {
+            self.face.audit(&mut result, v);
+        }
+        result
     }
     fn key(&self, level: usize) -> GroupKey<'_> {
         let alone = self.individual || self.strict || level == 3;
-        let by_work = matches!(level, 2 | 3 | ZONE_WORK)
+        let by_work = matches!(level, 2 | 3 | ZONE_WORK | SITE_WORK)
             || matches!(level, 1 | ZONE_PART) && self.part.is_empty()
             || level == 0 && self.division.is_empty();
+        let scoped = level == SITE_WORK;
         GroupKey {
             doc: self.doc,
-            root: &self.root,
-            division: self.site(level),
+            root: if scoped {
+                self.root.split('\u{1f}').next().unwrap_or_default()
+            } else {
+                &self.root
+            },
+            division: if scoped {
+                self.face.division(self)
+            } else {
+                self.site(level)
+            },
             zone: if level >= ZONE_PART {
-                self.zone.trim()
+                self.area(level)
             } else {
                 ""
             },
-            part: if level == 0 { "" } else { &self.part },
+            part: if scoped {
+                self.face.scope(self)
+            } else if level == 0 {
+                ""
+            } else {
+                &self.part
+            },
             title: self.title(level),
             unit: if by_work {
                 materials::unit(&self.unit)
@@ -297,6 +334,7 @@ impl Entry {
                 String::new()
             },
             single: if alone { self.row + 1 } else { 0 },
+            site: scoped.then(|| self.face.key()),
         }
     }
 }
@@ -426,7 +464,9 @@ impl Book {
                     group
                 );
                 let place = format!("{} 第{}行", here, v["row"].as_u64().unwrap_or_default());
+                let face = site::Face::recognize(v, &stack, &zone);
                 lines.push(Entry {
+                    face,
                     doc,
                     row,
                     kind: typ,
@@ -452,11 +492,12 @@ impl Book {
                 });
             }
         }
+        site::reconcile(&mut lines);
         Self {
             docs,
             lines,
             level: if options.estimate {
-                ZONE_WORK
+                SITE_WORK
             } else if hierarchical {
                 1
             } else {
@@ -523,7 +564,7 @@ impl Book {
                     .entry((e.doc, scope, e.group(self.level)))
                     .or_insert(n);
             }
-            groups.sort_by_key(|g| {
+            groups.sort_by_cached_key(|g| {
                 let e = &self.lines[g[0]];
                 (
                     e.doc,
@@ -548,6 +589,10 @@ impl Book {
             }
             src["name"] = name.as_ref().into();
             src["group"] = first.group(self.level).into();
+            if self.level == SITE_WORK {
+                src["siteArea"] = first.face.area.trim().into();
+                src["siteBuilding"] = first.face.building.trim().into();
+            }
             let mut audit = Vec::new();
             let mut refs = Vec::new();
             let mut units = HashSet::new();
@@ -678,6 +723,75 @@ mod tests {
     fn book(csv: &str) -> Book {
         let doc = crate::draft::material("区域.csv", csv.as_bytes()).unwrap();
         Book::new(vec![(0, doc)], materials::Options::default())
+    }
+
+    #[test]
+    fn site_work_reconciles_rows_without_mixing_faces_rates_or_units() {
+        let csv = "施工区域,施工单体,施工部位,项目名称,单位,工程量,规格型号,项目特征,日产量\n\
+                   东区,主楼,一层,钢筋,t,2,HRB400,第一批,\n\
+                   东区,主楼,一层,钢筋,吨,3,HRB400,第二批,\n\
+                   西区,主楼,一层,钢筋,t,4,HRB400,,\n\
+                   东区,配楼,一层,钢筋,t,5,HRB400,,\n\
+                   东区,主楼,二层,钢筋,t,6,HRB400,,\n\
+                   东区,主楼,一层,钢筋,t,7,HPB300,,\n\
+                   东区,主楼,一层,钢筋,kg,8,HRB400,,\n\
+                   东区,主楼,一层,钢筋,t,9,HRB400,,3";
+        let mut b = Book::new(
+            vec![(
+                0,
+                crate::draft::material("分区.csv", csv.as_bytes()).unwrap(),
+            )],
+            materials::Options {
+                estimate: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(b.level, SITE_WORK);
+        let docs = b.prepared().unwrap();
+        let works = docs[0].1["sources"].as_array().unwrap();
+        assert_eq!(works.len(), 7);
+        let merged = works
+            .iter()
+            .find(|r| r["boqRows"].as_array().unwrap().len() == 2)
+            .unwrap();
+        assert_eq!(merged["group"], "东区 / 主楼");
+        assert_eq!(merged["quantity"], 5.);
+        assert_eq!(merged["boqRows"][0]["sitePart"], "一层");
+        assert_eq!(merged["boqRows"][1]["note"], "第二批");
+        assert_eq!(merged["boqRows"][1]["spec"], "HRB400");
+        assert!(
+            works
+                .iter()
+                .any(|v| v["quantity"] == 9. && v["capacity"] == 3.)
+        );
+        b.lines[1].individual = true;
+        assert_eq!(b.groups().len(), 8);
+        b.lines[1].individual = false;
+        b.lines[3].face.building = "主楼".into();
+        assert_eq!(b.groups().len(), 6);
+        assert_eq!(b.lines[3].face.original_building, "配楼");
+    }
+
+    #[test]
+    fn site_work_joins_repeated_installation_work_but_keeps_physical_parts() {
+        let mut b = book(
+            "序号,项目名称,单位,数量\n1,房建工程,,\n1.1,一号楼-安装工程,,\n1.1.1,给水,,\n1.1.1.1,沟槽土方开挖,m3,8\n1.1.2,雨水,,\n1.1.2.1,沟槽土方开挖,m3,6\n1.1.3,地下室,,\n1.1.3.1,沟槽土方开挖,m3,7\n1.2,二号楼-安装工程,,\n1.2.1,雨水,,\n1.2.1.1,沟槽土方开挖,m3,5",
+        );
+        b.level = ZONE_WORK;
+        assert_eq!(b.groups().len(), 4);
+        b.level = SITE_WORK;
+        let docs = b.prepared().unwrap();
+        let works = docs[0].1["sources"].as_array().unwrap();
+        assert_eq!(works.len(), 3);
+        let merged = works.iter().find(|r| r["quantity"] == 14.).unwrap();
+        assert_eq!(merged["siteBuilding"], "一号楼");
+        assert_eq!(merged["boqRows"][0]["part"], "给水");
+        assert_eq!(merged["boqRows"][1]["part"], "雨水");
+        assert!(
+            works
+                .iter()
+                .any(|r| r["siteBuilding"] == "二号楼" && r["quantity"] == 5.)
+        );
     }
 
     #[test]

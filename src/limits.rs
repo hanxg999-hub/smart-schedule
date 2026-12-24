@@ -71,7 +71,11 @@ pub fn set_start(t: &mut V, date: chrono::NaiveDate) {
     if before >= date {
         return;
     }
-    t["source"]["beforeBalance"] = before.into();
+    if t["source"]["balanceStart"] != t["constraintStart"]
+        || !t["source"]["balanceStart"].is_string()
+    {
+        t["source"]["beforeBalance"] = before.into();
+    }
     t["source"]["balanceStart"] = date.clone().into();
     t["constraintStart"] = date.into();
 }

@@ -15,9 +15,14 @@ pub struct Capture {
     frame_cost: Vec<f64>,
     frame_time: Vec<f64>,
     limit_sample: Option<materials::Draft>,
+    original: Option<std::sync::Arc<Plan>>,
     last: Instant,
 }
 impl Capture {
+    pub fn offer_preview(&self) -> bool {
+        self.idx == 49
+    }
+
     pub fn new(dest: PathBuf, mode: String) -> Result<Self> {
         fs::create_dir_all(&dest)?;
         if fs::read_dir(&dest)?.next().is_some() {
@@ -33,6 +38,7 @@ impl Capture {
             frame_cost: vec![],
             frame_time: vec![],
             limit_sample: None,
+            original: None,
             last: Instant::now(),
             t0: Instant::now(),
             step: Instant::now(),
@@ -158,6 +164,21 @@ impl Capture {
                     self.stats[self.idx]["limits"] = json!({"open":panel.open&&panel.limits,
                         "confirm":panel.can_confirm(),"issues":panel.report.issues,"peaks":panel.report.totals});
                 }
+                if (40..=43).contains(&self.idx) {
+                    self.stats[self.idx]["view"] = "资源计划".into();
+                    self.stats[self.idx]["resources"] = app.mobilization.stats();
+                    self.stats[self.idx]["sample"] = self.original.is_some().into();
+                }
+                if (44..=46).contains(&self.idx) {
+                    self.stats[self.idx]["hierarchy"] = if app.zone_summary() {
+                        json!(app.tree.counts())
+                    } else {
+                        V::Null
+                    };
+                }
+                if (47..=49).contains(&self.idx) {
+                    self.stats[self.idx]["appearance"] = json!({"update": app.update_notice().is_some(), "reduced": crate::glass::reduced(c),"offer":self.offer_preview()});
+                }
                 self.idx += 1;
                 self.frames = 0;
                 self.waiting = false;
@@ -176,7 +197,7 @@ impl Capture {
                     self.mode = "fast".into()
                 }
             }
-            if (self.mode == "fast" && self.idx >= 1) || self.idx >= 40 {
+            if (self.mode == "fast" && self.idx >= 1) || self.idx >= 50 {
                 let v = json!({"render":app.render,"first_frame_ms":self.first,"screens":self.stats,"benchmarks":self.benchmarks});
                 fs::write(
                     self.out.join("window.json"),
@@ -380,6 +401,69 @@ impl Capture {
                     app.docs.resources.open = true;
                     app.docs.resources.limits = true;
                 }
+                40 => {
+                    app.dismiss();
+                    // 无有效机具的样本仅在资源页临时切到合成工程，分级验收前恢复原工程。
+                    let has_machine = app.plan.data.rows.iter().enumerate().any(|(i, t)| {
+                        app.plan.data.durations[i] > 0
+                            && t["resources"].as_array().into_iter().flatten().any(|n| {
+                                n["kind"] == "机械"
+                                    && value(&n["demand"]) > 0
+                                    && !s(&n["name"]).trim().is_empty()
+                            })
+                    });
+                    if !has_machine {
+                        self.original = Some(app.plan.clone());
+                        let p = resource_sample();
+                        files::write_new(
+                            &self.out.join("资源调度样例_时标.json"),
+                            &serde_json::to_vec_pretty(&p.scheduled(false)).unwrap(),
+                        )
+                        .unwrap();
+                        app.reset(p, vec![]);
+                    }
+                    app.set_view(View::Bars);
+                    app.open_resources();
+                }
+                41..=43 => app.mobilization.inspect(self.idx),
+                44 => {
+                    if let Some(p) = self.original.take() {
+                        app.reset(p, vec![]);
+                    }
+                    app.set_view(View::Bars);
+                    app.critical = false;
+                    app.filter.clear();
+                    app.group.clear();
+                    app.canvas.list = false;
+                    app.refilter();
+                    if app.zone_summary() {
+                        app.tree.open_all(&app.plan);
+                        app.zones.tree_rows(&app.plan, &app.rows, &mut app.tree);
+                        let i = app.zones.inspect_branch();
+                        app.scroll = Some(i.saturating_sub(1) as f32 * app.style.height);
+                    }
+                }
+                45 => {
+                    if app.zone_summary() {
+                        let i = app.zones.inspect_branch();
+                        app.open_tree_row(i, true);
+                        app.scroll = Some(i.saturating_sub(1) as f32 * app.style.height);
+                    }
+                }
+                46 => {
+                    app.tree.clear();
+                    app.scroll = Some(0.);
+                }
+                47 => {
+                    app.updates.inspect_notice(true);
+                }
+                48 => {
+                    app.updates.inspect_notice(false);
+                    crate::glass::set_reduced(c, true);
+                }
+                49 => {
+                    crate::glass::set_reduced(c, false);
+                }
                 26 => {
                     let mut b = app.docs.ledger.take().unwrap().book;
                     b.level = boq::ZONE_PART;
@@ -461,6 +545,33 @@ fn inspected_zone(p: &Plan) -> String {
         })
         .unwrap_or_default()
         .to_owned()
+}
+
+fn resource_sample() -> std::sync::Arc<Plan> {
+    let mut tasks = vec![];
+    for (id, area, building, task, days, qty, crew, before, gap) in [
+        ("A", "东区", "1 号楼", "桩基一段", 5, 2, 12, "", 0),
+        ("B", "东区", "2 号楼", "桩基二段", 6, 1, 8, "", 0),
+        ("C", "西区", "3 号楼", "桩基一段", 4, 2, 13, "A", 1),
+        ("D", "西区", "3 号楼", "桩基二段", 4, 1, 6, "C", 0),
+        ("E", "南区", "4 号楼", "桩基一段", 5, 2, 12, "D", 2),
+        ("F", "南区", "5 号楼", "桩基二段", 3, 2, 10, "E", 9),
+    ] {
+        let pred = if before.is_empty() {
+            json!([])
+        } else {
+            json!([{"id":before,"lag":gap}])
+        };
+        tasks.push(
+            json!({"id":id,"name":task,"group":area,"duration":days,"predecessors":pred,
+            "source":{"siteArea":area,"siteBuilding":building},
+            "resources":[{"kind":"班组","name":"桩基班","demand":1,"limit":2},
+            {"kind":"人员","name":"桩基工","demand":crew,"limit":24},
+            {"kind":"机械","name":"旋挖钻机","demand":qty,"limit":3}]}),
+        );
+    }
+    Plan::open(json!({"version":2,"name":"资源调度示例","calendar":{"weekends":true,"holidays":[]},
+        "start":"2027-01-04","resourceCaps":[{"kind":"机械","name":"旋挖钻机","limit":3}],"tasks":tasks}),true).unwrap().0
 }
 
 fn summary(values: &mut [f64]) -> V {

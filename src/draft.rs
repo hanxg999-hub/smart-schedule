@@ -256,6 +256,21 @@ impl Doc {
         ] {
             src[k] = shorten(get(k), max).into();
         }
+        if self.planning {
+            for (key, max) in [
+                ("siteArea", 80),
+                ("siteBuilding", 120),
+                ("sitePart", 120),
+                ("spec", 160),
+            ] {
+                if !get(key).is_empty() {
+                    src[key] = shorten(get(key), max).into();
+                }
+            }
+            if !get("siteArea").is_empty() {
+                src["group"] = shorten(get("siteArea"), 80).into();
+            }
+        }
         let mut reviews = vec![];
         for (key, label) in [
             ("quantity", "工程量"),
@@ -538,6 +553,19 @@ impl Doc {
             }
             if let Some(k) = ALIASES.get(&label) {
                 if self.planning {
+                    // 区域、单体、部位可同时出现。兼容旧表的 group，禁止后列冲掉前列。
+                    if k == "group" {
+                        match label.as_str() {
+                            "施工部位" | "部位" => {
+                                map.insert("sitePart".to_string(), c);
+                            }
+                            "施工区域" | "施工分区" | "施工区" | "分区" | "工区" | "施工工区"
+                            | "标段分区" => {
+                                map.insert("siteArea".to_string(), c);
+                            }
+                            _ => {}
+                        }
+                    }
                     if k == "name" {
                         let rank = name_priority(&label);
                         if rank <= priority {
@@ -965,6 +993,17 @@ pub fn parse(v: V) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_area_building_location_and_spec_columns() {
+        let doc=material("示例.csv","施工区域,单体,施工部位,项目名称,单位,数量,规格型号,项目特征\n西区,主楼,二层,浇筑,m³,60,C30,泵送".as_bytes()).unwrap();
+        let r = &doc["sources"][0];
+        assert_eq!(r["group"], "西区");
+        assert_eq!(r["siteArea"], "西区");
+        assert_eq!(r["siteBuilding"], "主楼");
+        assert_eq!(r["sitePart"], "二层");
+        assert_eq!(r["spec"], "C30");
+        assert_eq!(r["note"], "泵送");
+    }
     #[test]
     fn planning_serial_quantity_and_context_are_independent() {
         let csv = "序号,项目编码,项目名称,单位,数量,单价,合价,项目特征\n\

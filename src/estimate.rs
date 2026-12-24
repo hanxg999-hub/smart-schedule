@@ -422,7 +422,7 @@ fn fill(d: &mut Draft, reserve: bool) -> Result<()> {
     size(d, &constrained, &mut jobs)?;
     if d.balance && !fixed.is_empty() {
         // 已经调入现场的同一组机具可沿释放链转场。尽量提前退场，不扩大峰值，
-        // 也不因按整天向上取整而额外增加台日。只调整未经人工核定的估算工作。
+        // 额外台日同时控制在向上取整余量内和原投入 5% 以内。只调整未核定的建议。
         let mut deployed = Limits::new();
         let manual = crate::limits::map(&d.caps);
         for job in &jobs {
@@ -432,13 +432,76 @@ fn fill(d: &mut Draft, reserve: bool) -> Result<()> {
                 *peak = (*peak).max(job.teams);
             }
         }
-        for j in jobs.iter_mut().filter(|j| !j.partial) {
-            let Some(&peak) = deployed.get(&key("机械", j.class.plant)) else {
+        // 对同一受限机群的两轮作业之间的准备工序，优先复用其它工作面已经调入的资源。
+        // 不改变有施组、手填或固定工期的任务。工作面并行数使用原工艺上限。
+        let mut team_peak = Limits::new();
+        let mut chains = BTreeMap::<(String, crate::limits::Key), (usize, usize)>::new();
+        for j in &jobs {
+            if j.partial {
+                continue;
+            }
+            let k = key("机械", j.class.plant);
+            let peak = team_peak.entry(k.clone()).or_default();
+            *peak = (*peak).max(j.teams);
+            let group = d.rows[j.row].group.trim();
+            if group.is_empty() || !deployed.contains_key(&k) {
+                continue;
+            }
+            let span = chains.entry((group.into(), k)).or_insert((j.row, j.row));
+            span.0 = span.0.min(j.row);
+            span.1 = span.1.max(j.row);
+        }
+        let mut preparation = vec![false; d.rows.len()];
+        // 只追溯工艺紧前关系，跳过穿插的无关工作和临时资源连线。
+        let by_id: BTreeMap<_, _> = d
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id.as_str(), i))
+            .collect();
+        for ((group, _), (lo, hi)) in chains {
+            if lo == hi {
+                continue;
+            }
+            let mut stack = vec![hi];
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some(row) = stack.pop() {
+                let task = constrained.row(constrained.ids[&d.rows[row].id]);
+                for e in task["predecessors"].as_array().into_iter().flatten() {
+                    if e["resource"] == true {
+                        continue;
+                    }
+                    if let Some(&i) = by_id.get(s(&e["id"]))
+                        && i > lo
+                        && i < hi
+                        && d.rows[i].group.trim() == group
+                        && seen.insert(i)
+                    {
+                        preparation[i] = true;
+                        stack.push(i);
+                    }
+                }
+            }
+        }
+        for j in jobs
+            .iter_mut()
+            .filter(|j| !j.partial && !j.class.plant.is_empty())
+        {
+            let k = key("机械", j.class.plant);
+            let Some(&peak) = deployed.get(&k).or_else(|| {
+                if preparation[j.row] {
+                    team_peak.get(&k)
+                } else {
+                    None
+                }
+            }) else {
                 continue;
             };
             let count = j.days(j.teams) * i64::from(j.teams);
             for n in j.teams + 1..=peak.min(j.max) {
-                if j.days(n) < j.days(j.teams) && j.days(n) * i64::from(n) <= count {
+                let days = j.days(n);
+                let extra = days * i64::from(n) - count;
+                if days < j.days(j.teams) && extra <= (count / 20).min(i64::from(n) - 1) {
                     j.teams = n;
                 }
             }

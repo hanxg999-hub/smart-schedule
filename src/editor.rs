@@ -64,6 +64,7 @@ pub struct App {
     pub redo: Vec<Arc<State>>,
     pub style: Style,
     pub canvas: crate::canvas::Canvas,
+    pub mobilization: crate::mobilization_ui::Board,
     pub picker: picker::Picker,
     pub prefs: preferences::Preferences,
     pub updates: update::Updates,
@@ -74,6 +75,7 @@ pub struct App {
     pub group: ZoneFilter,
     pub groups: Vec<String>,
     pub zones: overview::ZoneOverview,
+    pub tree: overview::WorkTree,
     pub zone_detail: Option<Arc<ZoneDetail>>,
     pub rows: Vec<usize>,
     pub order: Vec<usize>,
@@ -160,10 +162,15 @@ impl App {
     ) -> Self {
         let (tx, rx) = channel();
         let prefs = preferences::Preferences::load(&base);
-        let db = Store::new(base);
+        let db = Store::new(base.clone());
         let (err, db) = match db {
             Ok(db) => (String::new(), Some(Arc::new(db))),
             Err(e) => (e.1, None),
+        };
+        let updates = if qa.is_none() && db.is_some() {
+            update::Updates::load(&base)
+        } else {
+            Default::default()
         };
         let mut app = Self {
             ctx,
@@ -174,9 +181,10 @@ impl App {
             redo: vec![],
             style: Style::default(),
             canvas: Default::default(),
+            mobilization: Default::default(),
             picker: Default::default(),
             prefs,
-            updates: Default::default(),
+            updates,
             stamp: json!({}),
             selected: None,
             filter: String::new(),
@@ -184,6 +192,7 @@ impl App {
             group: ZoneFilter::default(),
             groups: vec![],
             zones: Default::default(),
+            tree: Default::default(),
             zone_detail: None,
             rows: vec![],
             order: vec![],
@@ -226,9 +235,7 @@ impl App {
         };
         app.apply_preferences(true);
         app.reindex();
-        if app.qa.is_none() && app.prefs.current.online {
-            app.updates.check(&app.ctx, &app.prefs.current.channel);
-        }
+        app.poll_updates(true);
         if let Some(input) = initial {
             app.perform(Action::Open(input))
         } else if app.qa.is_none()
@@ -370,6 +377,9 @@ impl App {
             }
             if !find.is_empty()
                 && !(s(&t["group"]).trim().is_empty() && "未分区".contains(&find))
+                && !["siteArea", "siteBuilding"]
+                    .iter()
+                    .any(|&k| s(&t["source"][k]).to_lowercase().contains(&find))
                 && !["name", "wbs", "owner", "id", "group"]
                     .iter()
                     .any(|&k| s(&t[k]).to_lowercase().contains(&find))
@@ -393,7 +403,9 @@ impl App {
     pub fn reset(&mut self, p: Arc<Plan>, notes: Vec<String>) {
         self.plan = p;
         self.canvas = Default::default();
+        self.mobilization = Default::default();
         self.stamp = json!({});
+        self.tree.clear();
         self.selected = None;
         self.undo.clear();
         self.redo.clear();
@@ -496,6 +508,9 @@ impl App {
     pub fn dismiss(&mut self) {
         if self.updates.installing() {
             return;
+        }
+        if self.modal == Popup::Preferences {
+            self.updates.cancel_confirmation();
         }
         self.modal = if self.modal == Popup::Guard {
             self.previous_modal
@@ -666,7 +681,23 @@ impl App {
         }
         self.modal = Popup::Editor;
     }
+    pub fn open_resources(&mut self) {
+        self.canvas.source = None;
+        self.mobilization.open = true;
+        self.search_focus = false;
+    }
+    pub fn export_view(&mut self) {
+        if self.mobilization.open
+            && let Some(i) = crate::files::FORMATS
+                .iter()
+                .position(|(kind, _)| *kind == "xlsx")
+        {
+            self.selected_format = i;
+        }
+        self.modal = Popup::Export
+    }
     pub fn set_view(&mut self, view: View) {
+        self.mobilization.open = false;
         if self.style.view != view {
             self.canvas.source = None;
             self.canvas.curve_zoom = 1.;
@@ -732,12 +763,16 @@ impl App {
             } else if key(Key::N) {
                 self.request(Action::New)
             } else if key(Key::E) || key(Key::P) {
-                self.modal = Popup::Export
+                self.export_view()
             } else if key(Key::Z) {
                 self.undo(c.input(|i| i.modifiers.shift))
             } else if key(Key::Y) {
                 self.undo(true)
             } else if key(Key::F) {
+                if self.mobilization.open {
+                    self.mobilization.focus_search = true;
+                    return;
+                }
                 if self.style.view.chart() {
                     self.canvas.list = true;
                     self.picker.open = false;
@@ -749,7 +784,37 @@ impl App {
             } else if key(Key::B) {
                 self.set_view(View::Bars)
             } else if key(Key::Num0) {
-                self.fit_canvas()
+                if self.mobilization.open {
+                    self.mobilization.window = 0;
+                } else {
+                    self.fit_canvas()
+                }
+            }
+            return;
+        }
+        if key(Key::Num6) {
+            self.open_resources();
+            return;
+        }
+        if self.mobilization.open {
+            // 资源视图只读。不能让删除或调整工作等快捷键落到背后的视图。
+            if key(Key::Escape) {
+                self.mobilization.open = false;
+            } else if key(Key::F1) {
+                self.modal = Popup::Help;
+            } else if key(Key::ArrowLeft) {
+                self.mobilization.step(-1);
+            } else if key(Key::ArrowRight) {
+                self.mobilization.step(1);
+            } else {
+                for (k, v) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
+                    .into_iter()
+                    .zip(VIEWS)
+                {
+                    if key(k) {
+                        self.set_view(v)
+                    }
+                }
             }
             return;
         }
@@ -813,7 +878,7 @@ impl App {
     fn render_frame(&mut self, c: &Context) {
         let t = Instant::now();
         self.receive();
-        self.updates.poll();
+        self.poll_updates(false);
         if c.input(|i| i.viewport().close_requested()) && !self.closing {
             c.send_viewport_cmd(ViewportCommand::CancelClose);
             self.request(Action::Exit);
@@ -1437,6 +1502,71 @@ mod tests {
         assert!(!a.dirty && a.undo.is_empty());
     }
 
+    #[test]
+    fn reminder_actions_do_not_change_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        c_ui::configure(&ctx);
+        let mut a = App::with_context(
+            ctx.clone(),
+            dir.path().into(),
+            dir.path().into(),
+            Instant::now(),
+            None,
+            None,
+            String::new(),
+        );
+        let before = a.plan.data.raw();
+        for width in [950., 1000., 1040., 1075., 1190., 1250., 1460., 1900.] {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(width, 655.))),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |c| a.render_frame(c));
+            let mut header = Vec::new();
+            for shape in output.shapes {
+                if let egui::epaint::Shape::Text(t) = shape.shape {
+                    let r = t.visual_bounding_rect();
+                    if r.center().y < 56. {
+                        header.push((r, t.galley.text().to_owned()));
+                    }
+                }
+            }
+            header.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
+            assert!(
+                header.iter().any(|(_, n)| n == "AI 一键排布")
+                    && header.iter().any(|(_, n)| n == "导出成果"),
+                "{width} {header:?}"
+            );
+            assert!(
+                header.windows(2).all(|w| w[0].0.right() <= w[1].0.left())
+                    && header.last().unwrap().0.right() < width,
+                "{width} {header:?}"
+            );
+        }
+        for label in ["稍后提醒", "跳过此版"] {
+            a.updates.inspect_notice(true);
+            idle(&mut a);
+            click(&mut a, label);
+            assert!(a.update_notice().is_none() && a.modal == Popup::None);
+        }
+        a.updates.inspect_notice(true);
+        click(&mut a, "查看更新");
+        assert!(a.modal == Popup::Preferences && a.prefs.tab == 2 && a.update_notice().is_none());
+        a.updates.inspect_notice(false);
+        key(&mut a, Key::Escape, false);
+        click(&mut a, "设置");
+        click(&mut a, "降低透明度");
+        click(&mut a, "保存设置");
+        assert!(crate::glass::reduced(&ctx));
+        assert!(
+            preferences::Preferences::load(dir.path())
+                .current
+                .reduce_transparency
+        );
+        assert_eq!(a.plan.data.raw(), before);
+        assert!(!a.dirty && a.undo.is_empty());
+    }
     #[test]
     fn controls_and_recovery() {
         let dir = tempfile::tempdir().unwrap();

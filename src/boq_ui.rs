@@ -1,6 +1,6 @@
 //! 清单复核。勾选、编辑与预览共用 Book 的分组和锁定规则，原始资料始终只读。
 use crate::{
-    boq::{Book, Entry, LEVELS, TYPES, ZONE_PART},
+    boq::{Book, Entry, LEVELS, SITE_WORK, TYPES, ZONE_PART},
     c_ui::{field, line, primary},
     ink::*,
     materials::unit,
@@ -20,6 +20,8 @@ pub struct Review {
     visible: Vec<usize>,
     query: String,
     zone_input: String,
+    building_input: String,
+    building_count: usize,
     zone_count: usize,
     zone_eligible: usize,
     kind: Option<usize>,
@@ -88,6 +90,10 @@ fn matches_query(e: &Entry, q: &str) -> bool {
             &e.code,
             &e.name,
             &e.zone,
+            &e.face.area,
+            &e.face.building,
+            &e.face.part,
+            &e.face.spec,
             &e.division,
             e.site(ZONE_PART),
             &e.part,
@@ -116,6 +122,8 @@ impl Review {
             visible: Vec::new(),
             query: String::new(),
             zone_input: String::new(),
+            building_input: String::new(),
+            building_count: 0,
             zone_count: 0,
             zone_eligible: 0,
             kind: None,
@@ -134,8 +142,13 @@ impl Review {
         self.included = 0;
         self.invalid = 0;
         let mut zones = std::collections::HashSet::new();
+        let mut buildings = std::collections::HashSet::new();
         for (g, rows) in self.groups.iter().enumerate() {
-            let zone = self.book.lines[rows[0]].zone.trim();
+            let entry = &self.book.lines[rows[0]];
+            let zone = entry.area(self.book.level);
+            if !entry.face.building.trim().is_empty() {
+                buildings.insert((zone, entry.face.building.trim()));
+            }
             if !zone.is_empty() {
                 zones.insert(zone);
             }
@@ -148,6 +161,7 @@ impl Review {
             }
         }
         self.zone_count = zones.len();
+        self.building_count = buildings.len();
         self.refilter()
     }
     fn selected_group(&self) -> Option<usize> {
@@ -204,17 +218,31 @@ impl Review {
         self.regroup();
     }
     fn assign_zone(&mut self, restore: bool) {
-        let name = self.zone_input.trim();
+        self.assign_site(restore, false);
+    }
+    fn assign_site(&mut self, restore: bool, building: bool) {
+        let name = if building {
+            self.building_input.trim()
+        } else {
+            self.zone_input.trim()
+        };
         if !restore && name.is_empty() {
             return;
         }
         for &i in &self.visible {
             let row = &mut self.book.lines[i];
             if row.enabled && !row.lock() {
-                if restore {
-                    row.zone.clone_from(&row.source_zone);
+                let (target, original) = if self.book.level != SITE_WORK {
+                    (&mut row.zone, &row.source_zone)
+                } else if building {
+                    (&mut row.face.building, &row.face.original_building)
                 } else {
-                    row.zone = name.into();
+                    (&mut row.face.area, &row.face.original_area)
+                };
+                if restore {
+                    target.clone_from(original);
+                } else {
+                    *target = name.into();
                 }
             }
         }
@@ -259,6 +287,7 @@ impl Review {
                 2 => "同分部、分项内，同工序且同单位的明细归并。",
                 3 => "保留原清单名称，每条单独排布。",
                 ZONE_PART => "各施工区域内按分项归并，缺分项用工序。",
+                SITE_WORK => "同单体同工艺归并，部位、规格列及计量单位分开，项目特征逐行保留。",
                 _ => "各施工区域内按同部位、工序和单位归并。",
             };
             line(ui, hint, 12.5, MUTED)
@@ -269,7 +298,7 @@ impl Review {
                 "boq-search",
                 &mut self.query,
                 212.,
-                "搜名称、编码、分部、区域或工序",
+                "搜名称、编码、区域、单体或工序",
             )
             .changed();
             reset |= ui.checkbox(&mut self.only, "仅入选").changed();
@@ -329,15 +358,48 @@ impl Review {
                 {
                     self.assign_zone(true);
                 }
-                line(
-                    ui,
-                    &format!(
-                        "已分 {} 区，空白沿用分部。不同表单独计量。",
-                        self.zone_count
-                    ),
-                    12.,
-                    MUTED,
-                );
+                if self.book.level == SITE_WORK {
+                    line(ui, "施工单体", 13., TEAL);
+                    field(
+                        ui,
+                        "boq-building",
+                        &mut self.building_input,
+                        128.,
+                        "如一号楼",
+                    );
+                    if ui
+                        .add_enabled(
+                            count > 0 && !self.building_input.trim().is_empty(),
+                            Button::new("指定单体"),
+                        )
+                        .on_hover_text("只调整筛选中已选的明细。不同区域的同名单体仍分开排布。")
+                        .clicked()
+                    {
+                        self.assign_site(false, true);
+                    }
+                    if ui.add_enabled(count > 0, Button::new("恢复单体")).clicked() {
+                        self.assign_site(true, true);
+                    }
+                    line(
+                        ui,
+                        &format!(
+                            "{} 区域 / {} 单体，缺区域时按章节暂分。",
+                            self.zone_count, self.building_count
+                        ),
+                        12.,
+                        MUTED,
+                    );
+                } else {
+                    line(
+                        ui,
+                        &format!(
+                            "已分 {} 区，空白沿用分部。不同表单独计量。",
+                            self.zone_count
+                        ),
+                        12.,
+                        MUTED,
+                    );
+                }
             });
         }
     }
@@ -385,7 +447,7 @@ impl Review {
         let mut toggle = None;
         ScrollArea::horizontal().id_salt("boq-x").show(ui, |ui| {
             let (head, _) = ui.allocate_exact_size(vec2(width, 25.), Sense::hover());
-            ui.painter().rect_filled(head, 3., rgb(0xe9f1f7));
+            ui.painter().rect_filled(head, 7., rgb(0xe2eefc));
             draw(
                 ui,
                 head,
@@ -400,7 +462,11 @@ impl Review {
                     } else {
                         "分部或部位"
                     },
-                    "分项",
+                    if self.book.level == SITE_WORK {
+                        "施工单体"
+                    } else {
+                        "分项"
+                    },
                     "归并后工作",
                     "来源",
                 ],
@@ -470,8 +536,16 @@ impl Review {
                                 &name,
                                 TYPES[e.kind],
                                 &amount,
-                                if by_zone { &e.zone } else { &e.division },
-                                &e.part,
+                                if by_zone {
+                                    e.area(self.book.level)
+                                } else {
+                                    &e.division
+                                },
+                                if self.book.level == SITE_WORK {
+                                    &e.face.building
+                                } else {
+                                    &e.part
+                                },
                                 target,
                                 &e.place,
                             ],
@@ -621,16 +695,22 @@ impl Review {
                         }
                     };
                 let by_zone = level >= ZONE_PART;
-                if by_zone {
+                if level == SITE_WORK {
+                    edit(ui, 3, "区域", &mut row.face.area, 116.);
+                    edit(ui, 4, "单体", &mut row.face.building, 116.);
+                    edit(ui, 5, "部位", &mut row.face.part, 94.);
+                } else if by_zone {
                     edit(ui, 3, "区域", &mut row.zone, 130.);
                 }
-                edit(
-                    ui,
-                    0,
-                    "分部",
-                    row.site_mut(level),
-                    if by_zone { 142. } else { 171. },
-                );
+                if level != SITE_WORK {
+                    edit(
+                        ui,
+                        0,
+                        "分部",
+                        row.site_mut(level),
+                        if by_zone { 142. } else { 171. },
+                    );
+                }
                 edit(
                     ui,
                     1,
@@ -824,6 +904,35 @@ mod tests {
         r.assign_zone(true);
         assert!(r.visible.is_empty());
         assert!(r.book.lines[2].zone.is_empty());
+    }
+
+    #[test]
+    fn site_batch_reassigns_selected_buildings_and_preserves_legacy_zones() {
+        let mut r = example();
+        r.book.level = SITE_WORK;
+        r.query = "土方".into();
+        r.regroup();
+        r.zone_input = "东区".into();
+        r.assign_zone(false);
+        r.building_input = "一号楼".into();
+        r.assign_site(false, true);
+        assert_eq!(r.building_count, 1);
+        assert_eq!(r.groups.len(), 2);
+        assert_eq!(r.book.lines[1].group(SITE_WORK), "东区 / 一号楼");
+        assert!(r.book.lines[1].zone.is_empty());
+        assert!(r.book.lines[5].face.building.is_empty());
+        r.query = "K2".into();
+        r.refilter();
+        r.building_input = "二号楼".into();
+        r.assign_site(false, true);
+        assert_eq!(r.groups.len(), 3);
+        assert_eq!(r.building_count, 2);
+        r.query = "二号楼".into();
+        r.refilter();
+        assert_eq!(r.visible, vec![2]);
+        r.assign_site(true, true);
+        assert!(r.visible.is_empty());
+        assert!(r.book.lines[2].face.building.is_empty());
     }
 
     #[test]

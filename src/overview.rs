@@ -1,5 +1,7 @@
 //! 分区总览只投影计划，不生成虚拟工作。筛选决定显示哪些分区，分区内始终汇总全部工作。
 use super::App;
+#[path = "work_tree.rs"]
+mod work_tree;
 #[path = "zone_network.rs"]
 mod zone_network;
 use crate::{
@@ -12,6 +14,7 @@ use chrono::{Local, NaiveDate};
 use eframe::egui::{ComboBox, CursorIcon, Rect, Sense, Ui, vec2};
 use lantu::project::{date, numeric};
 use std::{collections::HashMap, ops::Range};
+pub use work_tree::WorkTree;
 pub(crate) use zone_network::ZoneDetail;
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -112,8 +115,8 @@ impl App {
         self.ctx.request_repaint();
     }
     pub fn open_focused_zone(&mut self) {
-        if let Some(zone) = self.zones.focus.and_then(|j| self.zones.rows.get(j)) {
-            self.open_zone(zone.name.clone());
+        if let Some(j) = self.zones.focus {
+            self.open_tree_row(j, false);
         } else {
             self.message = "点击分区查看明细，或选择「全部明细」编辑工作".into();
         }
@@ -127,10 +130,16 @@ pub struct ZoneOverview {
     rows: Vec<Zone>,
     tasks: usize,
     network: Option<zone_network::Summary>,
+    tree_mode: bool,
 }
 #[derive(Default)]
 struct Zone {
     name: String,
+    path: Option<(String, Option<String>)>,
+    level: usize,
+    task: Option<usize>,
+    expanded: bool,
+    layered: bool,
     count: usize,
     critical: usize,
     start: i64,
@@ -159,7 +168,7 @@ impl ZoneOverview {
     }
     pub fn refresh(&mut self, p: &Plan, matches: &[usize], g: Option<&Graph>) {
         let today = Local::now().date_naive();
-        if self.as_of != Some(today) {
+        if self.as_of != Some(today) || self.tree_mode {
             *self = Self::build(p, matches, today);
         }
         if let Some(g) = g
@@ -224,7 +233,18 @@ impl ZoneOverview {
         c.rect(0., 0., f.width, HEADER, 0., rgb(0xecf2f7));
         let x = f.left;
         let y = HEADER * 0.5;
-        c.label(14., 15., 13.5, -1, INK, "施工分区");
+        c.label(
+            14.,
+            15.,
+            13.5,
+            -1,
+            INK,
+            if self.tree_mode {
+                "工作名称 · 分级"
+            } else {
+                "施工分区"
+            },
+        );
         let net = f.net.is_some();
         c.label(
             14.,
@@ -235,7 +255,7 @@ impl ZoneOverview {
             if net {
                 "点击查看分区网络"
             } else {
-                "点击查看工作明细"
+                "点箭头展开或折叠"
             },
         );
         c.label(duration_x(x), 15., 13., 0, INK, "工期");
@@ -258,7 +278,13 @@ impl ZoneOverview {
         f.time_header(c);
     }
 
-    pub fn body(&self, f: &Frame<'_>, ui: &mut Ui, r: Rect, range: Range<usize>) -> Option<String> {
+    pub fn body(
+        &self,
+        f: &Frame<'_>,
+        ui: &mut Ui,
+        r: Rect,
+        range: Range<usize>,
+    ) -> Option<(usize, bool)> {
         let mut c = Ink::Screen(ui.painter_at(r), r.min);
         let x = f.left;
         let rh = f.style.height;
@@ -286,25 +312,76 @@ impl ZoneOverview {
             let a = days[z.start as usize];
             let b = days[z.end as usize];
             let name = label(&z.name);
-            let count = format!("{} 项工作  ·  {} 项关键", z.count, z.critical);
+            let count = if let Some(i) = z.task {
+                format!(
+                    "{}  ·  {}",
+                    s(&f.p.row(i)["id"]),
+                    if z.critical > 0 {
+                        "关键工作"
+                    } else {
+                        "一般工作"
+                    }
+                )
+            } else {
+                format!("{} 项工作  ·  {} 项关键", z.count, z.critical)
+            };
             let color = if z.critical > 0 { RED } else { MUTED };
             let two_lines = rh >= 39.;
-            let remaining = duration_x(x) - 54.;
+            let indent = z.level as f32 * 16.;
+            let remaining = duration_x(x) - 54. - indent;
             c.rect(0., y - rh * 0.5, f.width, rh, 0., bg);
+            if self.tree_mode && z.task.is_none() && !response.hovered() && self.focus != Some(j) {
+                c.rect(
+                    0.,
+                    y - rh * 0.5 + 1.,
+                    x,
+                    rh - 2.,
+                    0.,
+                    if z.level == 0 {
+                        rgb(0xe9f4f4)
+                    } else {
+                        rgb(0xf1f6fa)
+                    },
+                );
+            }
             if z.critical > 0 {
                 c.rect(0., y - rh * 0.5 + 5., 3., rh - 10., 1., RED);
             }
-            c.arrow(17., y, 1., 0., TEAL);
+            if z.task.is_some() {
+                c.line(
+                    11. + indent,
+                    y,
+                    19. + indent,
+                    y,
+                    1.5,
+                    if z.critical > 0 { RED } else { TEAL },
+                );
+            } else if z.expanded {
+                c.arrow(16. + indent, y + 3., 0., 1., TEAL);
+            } else {
+                c.arrow(17. + indent, y, 1., 0., TEAL);
+            }
             c.label(
-                26.,
+                26. + indent,
                 if two_lines { y - 8. } else { y },
                 14.,
                 -1,
                 NAVY,
-                &fit(name, remaining, 14.),
+                &if z.task.is_some() {
+                    fit_work(name, remaining, 14.)
+                } else {
+                    fit(name, remaining, 14.)
+                },
             );
             if two_lines {
-                c.label(26., y + 9., 11.8, -1, color, &fit(&count, remaining, 11.8));
+                c.label(
+                    26. + indent,
+                    y + 9.,
+                    11.8,
+                    -1,
+                    color,
+                    &fit(&count, remaining, 11.8),
+                );
             }
             c.label(duration_x(x), y, 13., 0, INK, &z.duration().to_string());
             if x >= 490. {
@@ -333,7 +410,10 @@ impl ZoneOverview {
             }
             c.line(0., y + rh / 2., f.width, y + rh / 2., 0.8, LINE);
             if response.clicked() {
-                open = Some(z.name.clone());
+                let toggle = response
+                    .interact_pointer_pos()
+                    .is_some_and(|pt| pt.x - rect.left() <= indent + 32.);
+                open = Some((j, toggle));
             }
             response.on_hover_ui(|ui| {
                 ui.set_max_width(435.);
@@ -369,7 +449,13 @@ impl ZoneOverview {
                 }
                 line(
                     ui,
-                    "点击查看明细。筛选只决定分区是否显示，汇总保留全区工作。",
+                    if z.task.is_some() {
+                        "点击编辑此工作。"
+                    } else if self.tree_mode {
+                        "箭头独立展开、收起下级。汇总保留全部下级工作。"
+                    } else {
+                        "点击查看明细。筛选只决定分区是否显示，汇总保留全区工作。"
+                    },
                     12.,
                     MUTED,
                 );
@@ -404,6 +490,25 @@ impl ZoneOverview {
                     continue;
                 }
                 let width = (end - start).max(3.);
+                if z.task.is_some() {
+                    c.rect(
+                        start,
+                        y - 6.,
+                        width,
+                        12.,
+                        2.,
+                        if z.critical > 0 { RED } else { TEAL },
+                    );
+                    c.rect(
+                        start,
+                        y + 7.,
+                        width * (z.actual as f32 / 100.),
+                        2.,
+                        1.,
+                        NAVY,
+                    );
+                    continue;
+                }
                 c.rect(start, y - 7., width, 14., 2., rgb(0xb1e4df));
                 c.rect(
                     start,
@@ -424,11 +529,15 @@ impl ZoneOverview {
     pub fn legend(&self, ui: &mut Ui, total: usize, baseline: bool, net: bool) {
         line(
             ui,
-            &format!(
-                "显示 {} / {total} 个分区  ·  共 {} 项工作",
-                self.len(),
-                self.tasks
-            ),
+            &if self.tree_mode {
+                format!("分级显示 {} 行  ·  汇总 {} 项工作", self.len(), self.tasks)
+            } else {
+                format!(
+                    "显示 {} / {total} 个分区  ·  共 {} 项工作",
+                    self.len(),
+                    self.tasks
+                )
+            },
             12.5,
             MUTED,
         );

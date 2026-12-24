@@ -256,6 +256,20 @@ pub fn finish(d: &mut Draft) -> Result<()> {
     if let Some(msg) = p.control_warnings.first() {
         return Err(msg.clone().into());
     }
+    let (p, rotation) = crate::turnover::improve(p);
+    if !rotation.is_empty() {
+        for row in d.rows.iter_mut().filter(|r| r.include) {
+            let v = p.row(p.ids[&row.id]);
+            row.assignment.after = v["source"]["resourceAfter"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|x| s(x).to_owned())
+                .collect();
+        }
+        d.notice = format!("{rotation}{}", d.notice);
+        d.optimization = d.notice.clone();
+    }
     let improvement = smooth(&p)?;
     if !improvement.note.is_empty() {
         let mut dates = vec![None; p.len()];

@@ -455,6 +455,13 @@ impl Row {
             "note":self.flags.join("；")});
         if !self.boq.is_empty() {
             task["source"]["boqRows"] = self.boq.clone().into();
+            for key in ["siteArea", "siteBuilding"] {
+                if self.boq[0][key].is_string()
+                    && self.boq.iter().all(|r| r[key] == self.boq[0][key])
+                {
+                    task["source"][key] = self.boq[0][key].clone();
+                }
+            }
         }
         self.assignment.write(&mut task);
         Ok(task)

@@ -1,6 +1,6 @@
 use crate::{bill::Review, c_ui::*, charts::BASES, editor::*, ink::*, plan::*, *};
 use chrono::Local;
-use eframe::egui::{Frame as EFrame, *};
+use eframe::egui::*;
 use lantu::project::text;
 use std::sync::Arc;
 pub type Bill = Review;
@@ -14,6 +14,8 @@ pub struct Task {
     pub pred: String,
     pub owner: String,
     pub group: String,
+    pub area: String,
+    pub building: String,
     pub start: String,
     pub days: String,
     pub progress: String,
@@ -51,6 +53,8 @@ impl Task {
             pred: relation_string(t),
             owner: text(&t["owner"]),
             group: text(&t["group"]),
+            area: text(&t["source"]["siteArea"]),
+            building: text(&t["source"]["siteBuilding"]),
             start: text(&t["constraintStart"]),
             days: text(&t["duration"]),
             progress: text(&t["progress"]),
@@ -94,6 +98,38 @@ impl Task {
             ("constraintStart", &self.start),
         ] {
             row[k] = v.trim().into();
+        }
+        if self.area.trim() != s(&row["source"]["siteArea"])
+            || self.building.trim() != s(&row["source"]["siteBuilding"])
+        {
+            if !row["source"].is_null() && !row["source"].is_object() {
+                let original = row["source"].take();
+                row["source"] = json!({"originalSource":original});
+            }
+            // 工作分区单独填写时保留，只有从层级自动生成的分区随区域、单体联动。
+            let auto = self.group.trim().is_empty()
+                || (!self.insert
+                    && row["source"]["groupFromSite"] == true
+                    && self.group == s(&p.row(self.index)["group"]));
+            let a = self.area.trim();
+            let b = self.building.trim();
+            row["source"]["siteArea"] = a.into();
+            row["source"]["siteBuilding"] = b.into();
+            row["source"]["groupFromSite"] = auto.into();
+            if auto {
+                row["group"] = if b.is_empty() || b == a {
+                    a.into()
+                } else if a.is_empty() {
+                    b.into()
+                } else {
+                    format!("{a} / {b}").into()
+                };
+            }
+        } else if row["source"]["groupFromSite"] == true
+            && !self.insert
+            && self.group != s(&p.row(self.index)["group"])
+        {
+            row["source"]["groupFromSite"] = false.into();
         }
         if row["wbs"] == "" {
             row["wbs"] = row["id"].clone()
@@ -175,6 +211,18 @@ impl Task {
             field(ui, "owner", &mut self.owner, 228., "班组或责任人");
             ui.label("工作分区");
             field(ui, "group", &mut self.group, 250., "分部或作业区");
+        });
+        ui.horizontal(|ui| {
+            ui.label("施工区域");
+            field(
+                ui,
+                "siteArea",
+                &mut self.area,
+                228.,
+                "一级，留空沿用工作分区",
+            );
+            ui.label("施工单体");
+            field(ui, "siteBuilding", &mut self.building, 250., "二级，可留空");
         });
         ui.separator();
         ui.horizontal(|ui| {
@@ -477,7 +525,16 @@ impl App {
         }
     }
     fn export_dialog(&mut self, ui: &mut Ui) {
-        heading(ui, "导出成果", self.style.view.label());
+        let resource = self.mobilization.open;
+        heading(
+            ui,
+            "导出成果",
+            if resource {
+                "资源计划"
+            } else {
+                self.style.view.label()
+            },
+        );
         ui.horizontal_wrapped(|ui| {
             for (j, (_, label)) in files::FORMATS.iter().enumerate() {
                 if ui
@@ -498,7 +555,7 @@ impl App {
             ui,
             match fmt {
                 "pdf" => "横向矢量图，嵌入中文子集字体。每页重复表头，按完整工作行分幅。",
-                "xlsx" => "含工作明细、分期工作日、计划曲线、编制口径和月度计划。",
+                "xlsx" => "含工作明细和月度计划。有资源数据时附投入曲线、进退场及转场计划。",
                 "svg" | "png" => "按打印设置输出，多幅时新建同名文件夹，每幅独立编号。",
                 "json" => "保留任务、工作日历、基准、来源和扩展字段，可再次编辑。",
                 "xml" => "适用于基础 Project 数据交换。复杂日历和约束需回原软件核对。",
@@ -517,7 +574,11 @@ impl App {
         }
         line(
             ui,
-            "斜率图按当前选择导出，其他视图忽略行筛选和屏幕缩放。文件重名时请改名。",
+            if resource {
+                "资源计划请选 Excel，导出完整工程。PDF 和图片按进入资源页前的进度视图输出。"
+            } else {
+                "斜率图按当前选择导出，其他视图忽略行筛选和屏幕缩放。文件重名时请改名。"
+            },
             13.,
             MUTED,
         );
@@ -527,7 +588,11 @@ impl App {
             let suggested = format!(
                 "{}_{}_{}.{}",
                 files::clean(p.title()),
-                style.view.label(),
+                if resource && fmt == "xlsx" {
+                    "资源计划"
+                } else {
+                    style.view.label()
+                },
                 Local::now().format("%m%d_%H%M%S"),
                 fmt
             );
@@ -565,8 +630,11 @@ impl App {
             Popup::Guard | Popup::Delete => 495.,
             _ => 614.,
         };
-        Modal::new(Id::new(("dialog",modal as usize))).frame(EFrame::new().fill(WHITE).corner_radius(12).inner_margin(21)).show(c,|ui|->Result<()>{
-            ui.set_width(width);let mut dismiss=false;
+        let id = Id::new(("dialog", modal as usize));
+        Modal::new(id).area(Modal::default_area(id).fade_in(false)).backdrop_color(crate::glass::tint(NAVY,72)).frame(crate::glass::dialog(c)).show(c,|ui|->Result<()>{
+            ui.set_width(width);
+            crate::glass::sheet(ui.painter(),Rect::from_min_size(ui.min_rect().min-vec2(20.,20.),vec2(width+40.,114.)));
+            let mut dismiss=false;
             ScrollArea::vertical().id_salt("body").max_height(c.screen_rect().height()-138.).show(ui,|ui|->Result<()>{
                 match modal{
                     Popup::None=>{}
@@ -618,8 +686,8 @@ impl App {
                     Popup::Help=>{
                         heading(ui,"智能进度计划",concat!("原生桌面版   ",env!("CARGO_PKG_VERSION")));
                         ui.label("斜率图可自动生成、输入数量或勾选工序。勾选实时更新，红字为关键工作。");
-                        ui.label("右上角设置可调整界面、自动保存、图幅、输出目录和软件更新。");
-                        for t in ["Ctrl + N 新建    Ctrl + O 打开    Ctrl + S 保存    Ctrl + Shift + S 另存","Ctrl + E 导出    Ctrl + Z 撤销    Ctrl + Y 重做    Ctrl + F 筛选","拖动横道条调整最早开工，拖动右端调整工期，仍受日历和依赖约束。","按 1 至 5 切换视图，双击工作编辑，右键可插入、移动或删除。","Insert 新增    F2 编辑    Delete 删除    ↑ ↓ 选择    Esc 取消","Ctrl + I 一键排布    K 工作清单    Ctrl + B 横道图    Ctrl + 0 适应窗口","Ctrl + 滚轮缩放时间轴，Alt + 滚轮调行高，Shift + 滚轮横移。","清单中选紧前工作，点「连至…」再点紧后工作，Esc 取消。","双代号图以编号识别事件。含搭接或时距时按扩展事件图核读。","工程文件保存在程序旁的工程文件目录。导入文件作为新副本处理。"]{ui.label(t);}
+                        ui.label("右上角铃铛查看更新提醒，设置内可降低透明度、调整自动保存和打印输出。");
+                        for t in ["Ctrl + N 新建    Ctrl + O 打开    Ctrl + S 保存    Ctrl + Shift + S 另存","Ctrl + E 导出    Ctrl + Z 撤销    Ctrl + Y 重做    Ctrl + F 筛选","拖动横道条调整最早开工，拖动右端调整工期，仍受日历和依赖约束。","按 1 至 6 切换视图，双击工作编辑，右键可插入、移动或删除。","Insert 新增    F2 编辑    Delete 删除    ↑ ↓ 选择    Esc 取消","Ctrl + I 一键排布    K 工作清单    Ctrl + B 横道图    Ctrl + 0 适应窗口","Ctrl + 滚轮缩放时间轴，Alt + 滚轮调行高，Shift + 滚轮横移。","清单中选紧前工作，点「连至…」再点紧后工作，Esc 取消。","双代号图以编号识别事件。含搭接或时距时按扩展事件图核读。","工程文件保存在程序旁的工程文件目录。导入文件作为新副本处理。"]{ui.label(t);}
                         line(ui,&self.render,13.,TEAL);ui.label(format!("当前屏幕绘制 {} 行，上一帧界面构建 {:.2} ms",self.visible_count,self.frame_ms));
                         if !self.notes.is_empty()&&ui.button("查看工程核对信息").clicked(){self.modal=Popup::Info}
                     }

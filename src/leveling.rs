@@ -367,16 +367,23 @@ fn reorder(p: &Plan) -> Result<std::sync::Arc<Plan>> {
     Ok(result)
 }
 fn smooth_checked(result: &Plan) -> Result<crate::plan::State> {
+    let base = Plan::from(result.data.clone(), Some(result))?;
+    let (next, note) = crate::turnover::improve(base);
+    let result = next.as_ref();
     let improvement = crate::balance::smooth(result)?;
-    if improvement.shifts.is_empty() {
+    if note.is_empty() && improvement.shifts.is_empty() {
         return Ok((*result.data).clone());
     }
     let mut v = result.data.raw();
     for (i, dt) in improvement.shifts {
         crate::limits::set_start(&mut v["tasks"][i], dt);
     }
-    v["planningOptimization"] =
-        format!("{}{}", improvement.note, s(&v["planningOptimization"])).into();
+    v["planningOptimization"] = format!(
+        "{note}{}{}",
+        improvement.note,
+        s(&v["planningOptimization"])
+    )
+    .into();
     let checked = Plan::open(v, true)?.0;
     crate::optimize::check(&checked)?;
     if let Some(issue) = checked.control_warnings.first() {

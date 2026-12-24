@@ -10,95 +10,340 @@ use crate::{
 use eframe::egui::{Frame as EFrame, *};
 use lantu::project::{date, text};
 
+use crate::glass::{self, ACCENT, DEEP, Symbol, glyph, tint};
+
+#[derive(Clone, Copy, PartialEq)]
+enum ButtonStyle {
+    Normal,
+    Soft,
+    Accent,
+    Ai,
+}
+
+fn command(
+    ui: &mut Ui,
+    label: &str,
+    icon: Symbol,
+    style: ButtonStyle,
+    icons: bool,
+    only_icon: bool,
+) -> Response {
+    let primary = matches!(style, ButtonStyle::Accent | ButtonStyle::Ai);
+    let color = if primary { WHITE } else { NAVY };
+    let font = FontId::proportional(14.);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
+    let width = if only_icon {
+        34.
+    } else {
+        galley.size().x.ceil() + if icons { 42. } else { 21. }
+    };
+    let (r, res) = ui.allocate_exact_size(vec2(width, 34.), Sense::click());
+    let p = ui.painter();
+    let active = res.hovered() || res.has_focus();
+    let bg = match style {
+        ButtonStyle::Ai => {
+            if active {
+                rgb(0x4145b8)
+            } else {
+                rgb(0x5854c9)
+            }
+        }
+        ButtonStyle::Accent => {
+            if active {
+                DEEP
+            } else {
+                ACCENT
+            }
+        }
+        _ => tint(WHITE, if active { 239 } else { 149 }),
+    };
+    if primary || active || style == ButtonStyle::Soft {
+        glass::capsule(p, r, bg, primary);
+    }
+    if only_icon || icons {
+        let x = if only_icon {
+            r.center().x - 9.
+        } else {
+            r.left() + 9.
+        };
+        glyph(
+            p,
+            pos2(x, r.center().y - 9.),
+            icon,
+            if primary { WHITE } else { DEEP },
+        );
+    }
+    if !only_icon {
+        p.galley(
+            r.center() - galley.size() * 0.5 + vec2(if icons { 11. } else { 0. }, 0.),
+            galley,
+            color,
+        );
+    }
+    let res = res.on_hover_cursor(CursorIcon::PointingHand);
+    if only_icon {
+        res.on_hover_text(label)
+    } else {
+        res
+    }
+}
 impl App {
-    pub fn workspace(&mut self, c: &Context) {
-        TopBottomPanel::top("main")
-            .frame(
-                EFrame::new()
-                    .fill(NAVY)
-                    .inner_margin(Margin::symmetric(19, 0)),
+    fn navigation(&mut self, ui: &mut Ui) {
+        let r = ui.max_rect();
+        let full = r.width() >= 1190.;
+        let wide = r.width() >= 1075.;
+        glass::panel(ui.painter(), r.shrink2(vec2(12., 5.)), 21, 150);
+        ui.add_space(21.);
+        ui.spacing_mut().item_spacing.x = if full { 5. } else { 3. };
+        let (logo, _) = ui.allocate_exact_size(vec2(38., 34.), Sense::hover());
+        mark(ui.painter(), logo.min);
+        ui.label(RichText::new("智能进度计划").size(19.).strong().color(NAVY))
+            .on_hover_text(concat!("本机版本 ", env!("CARGO_PKG_VERSION")));
+        if wide {
+            ui.add_space(4.);
+            line(ui, env!("CARGO_PKG_VERSION"), 12.5, DEEP);
+        }
+        ui.add_space(if full { 14. } else { 7. });
+        ui.painter().vline(
+            ui.cursor().min.x,
+            logo.shrink(5.).y_range(),
+            Stroke::new(1.0_f32, tint(DEEP, 49)),
+        );
+        ui.add_space(5.);
+        if command(
+            ui,
+            "工程库",
+            Symbol::Library,
+            ButtonStyle::Normal,
+            full,
+            false,
+        )
+        .clicked()
+        {
+            self.library()
+        }
+        if command(ui, "新建", Symbol::New, ButtonStyle::Normal, full, false)
+            .on_hover_text("Ctrl + N")
+            .clicked()
+        {
+            self.request(Action::New)
+        }
+        if command(ui, "打开", Symbol::Folder, ButtonStyle::Normal, full, false)
+            .on_hover_text("Ctrl + O")
+            .clicked()
+        {
+            self.browse()
+        }
+        if command(
+            ui,
+            "清单编排",
+            Symbol::List,
+            ButtonStyle::Normal,
+            full,
+            false,
+        )
+        .clicked()
+        {
+            self.perform(Action::Bill)
+        }
+        if command(
+            ui,
+            "AI 一键排布",
+            Symbol::Sparkle,
+            ButtonStyle::Ai,
+            true,
+            false,
+        )
+        .on_hover_text("Ctrl + I")
+        .clicked()
+        {
+            self.err.clear();
+            self.modal = Popup::Ai;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(21.);
+            if command(
+                ui,
+                "导出成果",
+                Symbol::Export,
+                ButtonStyle::Accent,
+                full,
+                false,
             )
-            .exact_height(56.)
+            .on_hover_text("Ctrl + E")
+            .clicked()
+            {
+                self.export_view()
+            }
+            if command(ui, "保存工程", Symbol::Save, ButtonStyle::Soft, full, false)
+                .on_hover_text("Ctrl + S")
+                .clicked()
+            {
+                self.store(true, false)
+            }
+            if command(ui, "帮助", Symbol::Help, ButtonStyle::Normal, true, !wide).clicked() {
+                self.modal = Popup::Help
+            }
+            if command(
+                ui,
+                "设置",
+                Symbol::Settings,
+                ButtonStyle::Normal,
+                true,
+                r.width() < 1000.,
+            )
+            .clicked()
+            {
+                self.prefs.edit = self.prefs.current.clone();
+                self.prefs.tab = 0;
+                self.modal = Popup::Preferences;
+            }
+            let ready = self.updates.available();
+            let bell = command(
+                ui,
+                if ready {
+                    "有新版本，点击查看"
+                } else {
+                    "软件更新与提醒"
+                },
+                Symbol::Bell,
+                ButtonStyle::Normal,
+                true,
+                true,
+            );
+            if ready {
+                let o = bell.rect.center() + vec2(7., -7.);
+                ui.painter()
+                    .circle(o, 4.6, rgb(0xf04258), Stroke::new(1.4_f32, WHITE));
+            }
+            if bell.clicked() {
+                self.open_update_settings()
+            }
+            if ui.available_width() > 92. {
+                let label = if self.dirty {
+                    "待保存"
+                } else if self.demo {
+                    "示例工程"
+                } else {
+                    "本地工程"
+                };
+                line(
+                    ui,
+                    label,
+                    12.5,
+                    if self.dirty { rgb(0x984509) } else { MUTED },
+                );
+                let (dot, _) = ui.allocate_exact_size(vec2(8., 10.), Sense::hover());
+                ui.painter().circle_filled(
+                    dot.center(),
+                    3.4,
+                    if self.dirty { rgb(0xed802f) } else { SEA },
+                );
+            }
+        });
+    }
+    fn update_card(&mut self, c: &Context) {
+        let timer = Id::new("notice-time");
+        let Some(version) = self
+            .update_notice()
+            .filter(|_| !eframe::egui::Popup::is_any_open(c))
+        else {
+            c.data_mut(|d| d.remove::<(String, f64)>(timer));
+            return;
+        };
+        let card = Area::new(Id::new("release-reminder"))
+            .order(Order::Foreground)
+            .anchor(Align2::RIGHT_TOP, vec2(-17., 62.))
+            .fade_in(false)
+            .movable(false)
             .show(c, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.;
-                    let (r, _) = ui.allocate_exact_size(vec2(37., 34.), Sense::hover());
-                    mark(ui.painter(), r.min);
-                    ui.label(
-                        RichText::new("智能进度计划")
-                            .size(19.)
-                            .strong()
-                            .color(WHITE),
+                glass::dialog(c).inner_margin(15).show(ui, |ui| {
+                    ui.set_width(338.);
+                    glass::sheet(
+                        ui.painter(),
+                        Rect::from_min_size(ui.min_rect().min - vec2(15., 15.), vec2(368., 89.)),
                     );
-                    ui.add_space(8.);
-                    line(ui, env!("CARGO_PKG_VERSION"), 13., rgb(0x8ed0d2));
-                    ui.add_space(13.);
-                    let sep = ui.cursor().min.x;
-                    ui.painter()
-                        .vline(sep, r.y_range(), Stroke::new(1.0_f32, rgb(0x365168)));
-                    ui.add_space(11.);
-                    if dark(ui, "工程库", NAVY) {
-                        self.library()
-                    }
-                    if dark(ui, "新建", NAVY) {
-                        self.request(Action::New)
-                    }
-                    if dark(ui, "打开", NAVY) {
-                        self.browse()
-                    }
-                    if dark(ui, "清单编排", NAVY) {
-                        self.perform(Action::Bill)
-                    }
-                    if dark(ui, "AI 一键排布", rgb(0x087c81)) {
-                        self.err.clear();
-                        self.modal = Popup::Ai;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if dark(ui, "导出成果", TEAL) {
-                            self.modal = Popup::Export
-                        }
-                        if dark(ui, "保存工程", rgb(0x284962)) {
-                            self.store(true, false)
-                        }
-                        if dark(ui, "帮助", NAVY) {
-                            self.modal = Popup::Help
-                        }
-                        if dark(
-                            ui,
-                            if self.updates.available() {
-                                "设置 · 新版"
-                            } else {
-                                "设置"
-                            },
-                            NAVY,
-                        ) {
-                            self.prefs.edit = self.prefs.current.clone();
-                            self.prefs.tab = if self.updates.available() { 2 } else { 0 };
-                            self.modal = Popup::Preferences;
-                        }
-                        if ui.available_width() > 150. {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(36., 36.), Sense::hover());
+                        mark(ui.painter(), r.min);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.;
+                            ui.label(
+                                RichText::new(format!("发现新版本  {version}"))
+                                    .size(16.)
+                                    .strong()
+                                    .color(NAVY),
+                            );
                             line(
                                 ui,
-                                if self.dirty {
-                                    "●  待保存"
-                                } else if self.demo {
-                                    "示例工程"
-                                } else {
-                                    "本地工程"
-                                },
-                                13.,
-                                if self.dirty {
-                                    rgb(0xffcd88)
-                                } else {
-                                    rgb(0xbad4e6)
-                                },
+                                concat!(
+                                    "当前版本 ",
+                                    env!("CARGO_PKG_VERSION"),
+                                    "   ·   确认后才会安装"
+                                ),
+                                12.5,
+                                MUTED,
                             );
+                        });
+                    });
+                    ui.add_space(3.);
+                    ui.horizontal(|ui| {
+                        if primary(ui, "查看更新") {
+                            self.open_update_settings();
+                        }
+                        if ui
+                            .button("稍后提醒")
+                            .on_hover_text("24 小时后再次提醒")
+                            .clicked()
+                        {
+                            self.defer_update(false);
+                        }
+                        if subtle(ui, "跳过此版") {
+                            self.defer_update(true);
                         }
                     });
                 });
             });
-        TopBottomPanel::bottom("status").exact_height(31.).frame(EFrame::new().fill(rgb(0xeaf1f6)).inner_margin(Margin::symmetric(17,0))).show(c,|ui|{
+        let now = c.input(|i| i.time);
+        let over = card.response.contains_pointer();
+        let age = c.data_mut(|d| {
+            let (v, start) = d.get_temp_mut_or_insert_with(timer, || (version.clone(), now));
+            if over || *v != version {
+                *start = now;
+                *v = version;
+            }
+            now - *start
+        });
+        if age >= 15. {
+            self.updates.collapse_notice();
+            c.request_repaint();
+        } else {
+            c.request_repaint_after(std::time::Duration::from_secs_f64(15. - age.max(0.)));
+        }
+    }
+    pub fn workspace(&mut self, c: &Context) {
+        glass::backdrop(c);
+        TopBottomPanel::top("main")
+            .frame(EFrame::NONE)
+            .exact_height(56.)
+            .show(c, |ui| {
+                ui.horizontal_centered(|ui| self.navigation(ui));
+            });
+        TopBottomPanel::bottom("status").exact_height(31.).frame(EFrame::new().fill(if glass::reduced(c){WHITE}else{tint(WHITE,156)}).inner_margin(Margin::symmetric(17,0))).show(c,|ui|{
             ui.horizontal_centered(|ui|{
+                if self.offer_update_notice() || self.qa.as_ref().is_some_and(crate::qa::Capture::offer_preview) {
+                    let (icon,_) = ui.allocate_exact_size(vec2(18.,18.),Sense::hover());
+                    glyph(ui.painter(),icon.min,Symbol::Bell,DEEP);
+                    line(ui,"接收新版本提醒？",13.5,NAVY);
+                    line(ui,"启动时及每 24 小时检查，安装前需确认。",13.,MUTED);
+                    ui.spacing_mut().interact_size.y=24.;
+                    ui.spacing_mut().button_padding.y=3.;
+                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                        if ui.add(Button::new(RichText::new("开启提醒").color(WHITE).size(13.)).fill(ACCENT)).clicked(){self.choose_update_notice(true);}
+                        if ui.button(RichText::new("暂不开启").size(13.)).clicked(){self.choose_update_notice(false);}
+                    });
+                    return;
+                }
                 if !self.busy.is_empty(){ui.spinner();line(ui,&self.busy,12.5,TEAL)}
                 else{
                     let t=if !self.err.is_empty()&&self.modal==Popup::None{self.err.as_str()}else{self.message.as_str()};
@@ -108,7 +353,9 @@ impl App {
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                    if let Some(i)=self.selected{
+                    if self.mobilization.open{
+                        line(ui,"← → 切换工作日    /    Ctrl + F 查找资源    /    Esc 返回图表",12.5,MUTED)
+                    }else if let Some(i)=self.selected{
                         let z=self.plan.calc.times[i];
                         let detail=format!("{}    ·    总时差 {} d    ·    自由时差 {} d    ·    ES {}    EF {}",s(&self.plan.row(i)["id"]),z.ls-z.es,z.free,z.es,z.ef);
                         line(ui,&detail,12.5,TEAL)
@@ -117,69 +364,87 @@ impl App {
             });
         });
         CentralPanel::default()
-            .frame(
-                EFrame::new()
-                    .fill(PAPER)
-                    .inner_margin(Margin::symmetric(16, 10)),
-            )
+            .frame(EFrame::new().inner_margin(Margin::symmetric(16, 10)))
             .show(c, |ui| {
                 if self.prefs.current.overview {
                     self.overview(ui);
                 }
-                EFrame::new()
-                    .fill(WHITE)
-                    .corner_radius(8)
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.set_min_height(ui.available_height());
-                        ui.spacing_mut().item_spacing.y = 0.;
-                        self.tabs(ui);
-                        self.toolbar(ui);
-                        self.link_bar(ui);
-                        if self.canvas.list {
-                            self.with_list(ui)
-                        } else if self.style.view.chart() {
-                            self.curve_area(ui)
-                        } else {
-                            self.table(ui)
+                let frame = ui.available_rect_before_wrap();
+                glass::panel(ui.painter(), frame, 17, 201);
+                EFrame::new().inner_margin(1).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(ui.available_height());
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    self.tabs(ui);
+                    if self.mobilization.open {
+                        if let Some(id) = self.mobilization.show(ui, &self.plan, self.revision)
+                            && let Some(&i) = self.plan.ids.get(&id)
+                        {
+                            self.set_view(View::Bars);
+                            self.locate(i);
+                            self.ctx.request_repaint();
                         }
-                    });
+                        return;
+                    }
+                    self.toolbar(ui);
+                    self.link_bar(ui);
+                    if self.canvas.list {
+                        self.with_list(ui)
+                    } else if self.style.view.chart() {
+                        self.curve_area(ui)
+                    } else {
+                        self.table(ui)
+                    }
+                });
             });
+        self.update_card(c);
     }
     fn overview(&mut self, ui: &mut Ui) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.), Sense::hover());
         let p = &self.plan;
         let mut ink = Ink::Screen(ui.painter().clone(), r.min);
         let w = r.width();
-        let col = if w > 1190. { 126. } else { 102. };
+        let col = if w > 1190. { 134. } else { 105. };
         let begin = w - 4. * col;
+        let info_rect = Rect::from_min_max(r.min - vec2(0., 3.), r.min + vec2(begin - 6., 67.));
+        glass::panel(ui.painter(), info_rect, 17, 139);
         let has_resources = p.data.head["resourceRules"]
             .as_array()
             .is_some_and(|rs| !rs.is_empty());
         let name = fit(
             p.title(),
-            begin - if has_resources { 228. } else { 135. },
+            begin - if has_resources { 244. } else { 146. },
             20.,
         );
-        ink.label(3., 19., 20., -1, NAVY, &name);
+        ink.label(16., 19., 20., -1, NAVY, &name);
+        ui.interact(
+            Rect::from_min_size(
+                r.min + vec2(16., 6.),
+                vec2(begin - if has_resources { 244. } else { 146. }, 25.),
+            ),
+            ui.id().with("title"),
+            Sense::hover(),
+        )
+        .on_hover_text(p.title());
         let tw = ui.fonts(|f| {
             f.layout_no_wrap(name.to_string(), FontId::proportional(20.), NAVY)
                 .size()
                 .x
         });
-        let edit = Rect::from_min_size(r.min + vec2(tw + 20., 4.), vec2(84., 30.));
+        let edit = Rect::from_min_size(r.min + vec2(tw + 34., 4.), vec2(84., 30.));
         if ui
             .place(
                 edit,
-                Button::new(RichText::new("工程设置").color(TEAL).size(13.)).fill(WHITE),
+                Button::new(RichText::new("工程设置").color(DEEP).size(13.))
+                    .fill(tint(WHITE, 202))
+                    .corner_radius(15),
             )
             .clicked()
         {
             self.setup = Setup::new(p, false);
             self.modal = Popup::Settings
         }
-        let relevel=has_resources && ui.place(edit.translate(vec2(92.,0.)),Button::new(RichText::new("资源调平").color(TEAL).size(13.)).fill(WHITE))
+        let relevel=has_resources && ui.place(edit.translate(vec2(92.,0.)),Button::new(RichText::new("资源调平").color(DEEP).size(13.)).fill(tint(WHITE,202)).corner_radius(15))
           .on_hover_text("按已保存的班组、人员和机械重新错峰，保留手动关系与工期。调整可撤销，超出节点则保留原计划。").clicked();
         let cal = if p.data.head["calendar"]["weekends"] == true {
             "周一至周五"
@@ -223,12 +488,12 @@ impl App {
             );
         }
         ink.label(
-            4.,
-            50.,
+            16.,
+            47.,
             13.5,
             -1,
             if warn { RED } else { MUTED },
-            &fit(&info, begin - 20., 13.5),
+            &fit(&info, begin - 34., 13.5),
         );
         for (i, (label, num, color)) in [
             ("工作总数", p.len().to_string(), NAVY),
@@ -240,9 +505,35 @@ impl App {
         .enumerate()
         {
             let x = begin + i as f32 * col;
-            ink.line(x, 10., x, 60., 1., rgb(0xd2dfe9));
-            ink.label(x + 18., 16., 12.5, -1, MUTED, label);
-            ink.label(x + 18., 45., 22., -1, color, &num);
+            let panel = Rect::from_min_max(r.min + vec2(x + 5., -3.), r.min + vec2(x + col, 67.));
+            glass::panel(ui.painter(), panel, 16, 157);
+            let symbol = [
+                Symbol::List,
+                Symbol::Clock,
+                Symbol::Critical,
+                Symbol::Progress,
+            ][i];
+            let tone = [ACCENT, rgb(0x6652bd), rgb(0xcc4252), TEAL][i];
+            let show_icon = col > 115.;
+            if show_icon {
+                glyph(ui.painter(), r.min + vec2(x + 16., 8.), symbol, tone);
+            }
+            ink.label(
+                x + if show_icon { 40. } else { 13. },
+                17.,
+                12.5,
+                -1,
+                INK,
+                label,
+            );
+            ink.label(
+                x + if show_icon { 17. } else { 13. },
+                44.,
+                22.,
+                -1,
+                color,
+                &num,
+            );
         }
         ui.interact(
             Rect::from_min_size(r.min + vec2(w - col, 0.), vec2(col, 64.)),
@@ -264,46 +555,98 @@ impl App {
     }
     fn tabs(&mut self, ui: &mut Ui) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
-        let width = ((r.width() - 335.) / 5.).clamp(110., 147.);
-        ui.painter()
-            .hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, LINE));
-        for (j, v) in VIEWS.into_iter().enumerate() {
+        let width = ((r.width() - 335.) / 6.).clamp(94., 147.);
+        let track = Rect::from_min_size(r.min + vec2(7., 5.), vec2(width * 6. + 2., 38.));
+        ui.painter().rect_filled(
+            track,
+            19.,
+            if glass::reduced(ui.ctx()) {
+                rgb(0xe6eef7)
+            } else {
+                tint(DEEP, 18)
+            },
+        );
+        ui.painter().hline(
+            r.x_range(),
+            r.bottom(),
+            Stroke::new(1.0_f32, tint(DEEP, 29)),
+        );
+        for (j, view) in VIEWS.into_iter().map(Some).chain([None]).enumerate() {
             let a = Rect::from_min_size(r.min + vec2(8. + width * j as f32, 0.), vec2(width, 48.));
             let response = ui
                 .interact(a, ui.id().with(("tab", j)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let active = self.style.view == v;
-            let col = if active || response.hovered() {
-                TEAL
+            let active = if self.mobilization.open {
+                view.is_none()
             } else {
-                MUTED
+                view == Some(self.style.view)
             };
-            if response.hovered() {
-                ui.painter().rect_filled(a.shrink(4.), 5., PAPER);
+            let col = if active {
+                ACCENT
+            } else if response.hovered() {
+                DEEP
+            } else {
+                INK
+            };
+            let pill = a.shrink2(vec2(1., 7.));
+            if active {
+                glass::capsule(ui.painter(), pill, tint(WHITE, 243), false);
+            } else if response.hovered() {
+                ui.painter().rect_filled(pill, 17., tint(WHITE, 142));
             }
-            icon(ui.painter(), a.min + vec2(13., 15.), v, col);
+            let label = view.map_or("资源计划", |v| v.label());
+            let icons = width >= 114.;
+            let origin = a.center() - vec2((label.chars().count() as f32 * 14.5 + 25.) * 0.5, 9.);
+            if icons {
+                if let Some(v) = view {
+                    icon(ui.painter(), origin, v, col);
+                } else {
+                    let mut c = Ink::Screen(ui.painter_at(a), origin);
+                    for (x, h) in [(1., 7.), (6., 16.), (11., 11.), (16., 5.)] {
+                        c.rect(x, 17. - h, 3., h, 1., col);
+                    }
+                }
+            }
             ui.painter().text(
-                a.min + vec2(40., 24.),
-                Align2::LEFT_CENTER,
-                v.label(),
-                FontId::proportional(15.),
+                if icons {
+                    origin + vec2(25., 9.)
+                } else {
+                    a.center()
+                },
+                if icons {
+                    Align2::LEFT_CENTER
+                } else {
+                    Align2::CENTER_CENTER
+                },
+                label,
+                FontId::proportional(14.5),
                 col,
             );
-            if active {
-                ui.painter().rect_filled(
-                    Rect::from_min_size(a.min + vec2(6., 45.), vec2(width - 16., 3.)),
-                    2.,
-                    SEA,
-                );
-            }
             if response.clicked() {
-                self.set_view(v)
+                if let Some(v) = view {
+                    self.set_view(v)
+                } else {
+                    self.open_resources()
+                }
+            }
+            if view.is_none() {
+                response.on_hover_text("6   按工作日查看人员、机械及班组投入和进退场计划");
             }
         }
-        self.canvas_tools(
-            ui,
-            Rect::from_min_max(r.min + vec2(8. + width * 5., 0.), r.max - vec2(137., 0.)),
-        );
+        let tools = Rect::from_min_max(r.min + vec2(8. + width * 6., 0.), r.max - vec2(137., 0.));
+        if self.mobilization.open {
+            let b = Rect::from_min_size(tools.right_top() + vec2(-117., 8.), vec2(110., 32.));
+            if ui
+                .place(b, Button::new("导出资源附表"))
+                .on_hover_text("Excel 进度附表包含全项目资源曲线和进退场与转场计划。")
+                .clicked()
+            {
+                self.export_view()
+            }
+        } else {
+            self.canvas_tools(ui, tools);
+        }
+
         for (j, (name, enabled)) in [
             ("重做", !self.redo.is_empty()),
             ("撤销", !self.undo.is_empty()),
@@ -466,6 +809,29 @@ impl App {
                 if self.style.view == View::Bars {
                     if !summary {
                         ui.checkbox(&mut self.style.links, "关系线");
+                    } else {
+                        ui.menu_button("分级", |ui| {
+                            if ui.button("全部展开").clicked() {
+                                self.tree.open_all(&self.plan);
+                                self.scroll = Some(0.);
+                                self.zones.focus = None;
+                                ui.close();
+                            }
+                            if ui.button("展开至单体").clicked() {
+                                self.tree.open_areas(&self.plan);
+                                self.scroll = Some(0.);
+                                self.zones.focus = None;
+                                ui.close();
+                            }
+                            if ui.button("全部折叠").clicked() {
+                                self.tree.clear();
+                                self.scroll = Some(0.);
+                                self.zones.focus = None;
+                                ui.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text("展开或收起工作名称的下级明细");
                     }
                     ui.checkbox(&mut self.style.baseline, "基准");
                 }
@@ -655,7 +1021,9 @@ impl App {
         };
         let w = ui.available_width() - 12.;
         let summary = self.zone_summary();
-        if summary {
+        if summary && view == View::Bars {
+            self.zones.tree_rows(&p, &self.rows, &mut self.tree);
+        } else if summary {
             self.zones.refresh(&p, &self.rows, net);
         }
         let left = if summary {
@@ -1109,8 +1477,8 @@ impl App {
                 line(ui, "━ 基准计划", 12.5, MUTED)
             }
         });
-        if let Some(name) = drill_down {
-            self.open_zone(name);
+        if let Some((j, toggle)) = drill_down {
+            self.open_tree_row(j, toggle);
         }
     }
 }

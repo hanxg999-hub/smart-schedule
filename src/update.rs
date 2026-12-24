@@ -336,13 +336,188 @@ enum State {
     Done(PathBuf),
     Failed(String),
 }
+const DAY: i64 = 86_400;
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+// 仅存用户的提醒选择和检查时间，绝不从这个文件导入可安装的版本或下载地址。
+#[derive(Default, Debug, PartialEq)]
+struct Reminder {
+    checked: i64,
+    skipped: String,
+    deferred: String,
+    until: i64,
+}
+impl Reminder {
+    fn decode(data: &V, current: i64) -> Self {
+        let read = |k: &str| {
+            data[k]
+                .as_str()
+                .filter(|v| version(v) > version(VERSION))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Self {
+            checked: data["checked"]
+                .as_i64()
+                .filter(|n| *n > 0 && *n <= current)
+                .unwrap_or_default(),
+            skipped: read("skipped"),
+            deferred: read("deferred"),
+            until: data["until"]
+                .as_i64()
+                .filter(|n| *n > current && *n <= current.saturating_add(DAY))
+                .unwrap_or_default(),
+        }
+    }
+    fn encode(&self) -> V {
+        serde_json::json!({"checked":self.checked,"skipped":self.skipped,"deferred":self.deferred,"until":self.until})
+    }
+    fn next(&self, current: i64) -> i64 {
+        if self.checked == 0 || current < self.checked {
+            0
+        } else {
+            (self.checked + DAY - current).max(0)
+        }
+    }
+    fn muted(&self, tag: &str, current: i64) -> bool {
+        tag == self.skipped
+            || (tag == self.deferred && current < self.until && self.until - current <= DAY)
+    }
+    fn dismiss(&mut self, tag: String, skip: bool, current: i64) {
+        if skip {
+            self.skipped = tag;
+            self.until = 0;
+            self.deferred.clear();
+        } else {
+            self.deferred = tag;
+            self.until = current + DAY;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Updates {
     state: State,
     rx: Option<Receiver<State>>,
     channel: Channel,
+    reminders: Reminder,
+    cache: Option<PathBuf>,
+    warning: bool,
+    preview: bool,
+    viewed: String,
 }
 impl Updates {
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join("更新提醒.json");
+        let reminders = storage::read_json(&path)
+            .ok()
+            .map(|v| Reminder::decode(&v, now()))
+            .unwrap_or_default();
+        Self {
+            cache: Some(path),
+            reminders,
+            ..Default::default()
+        }
+    }
+    fn remember(&mut self) {
+        // 只对已取得本实例写锁的工程目录落盘。只读、失败时仍保留本次选择。
+        self.warning = match &self.cache {
+            Some(path) => {
+                storage::write_file(path, self.reminders.encode().to_string().as_bytes()).is_err()
+            }
+            None => true,
+        };
+    }
+    pub fn cancel_confirmation(&mut self) {
+        if let State::Confirm(r, sources) = &self.state {
+            self.state = State::Ready(r.clone(), sources.clone());
+        }
+    }
+    /// 独立的验收样例不包含 Release，不能据此下载或安装。
+    pub fn inspect_notice(&mut self, show: bool) {
+        self.preview = show;
+    }
+    fn ready(&self) -> Option<&str> {
+        match &self.state {
+            State::Ready(r, _) | State::Confirm(r, _) if version(&r.version) > version(VERSION) => {
+                Some(&r.version)
+            }
+            _ => None,
+        }
+    }
+    pub fn notice(&self, enabled: bool) -> Option<String> {
+        if self.preview {
+            return Some("下一版本（示例）".into());
+        }
+        let tag = self.ready()?;
+        (enabled && tag != self.viewed && !self.reminders.muted(tag, now())).then(|| tag.to_owned())
+    }
+    /// 仅收起当前会话的卡片，铃铛继续标记可用版本。
+    pub fn collapse_notice(&mut self) {
+        if let Some(tag) = self.ready() {
+            self.viewed = tag.to_owned();
+        }
+    }
+    pub fn dismiss_notice(&mut self, skip: bool) -> bool {
+        if self.preview {
+            self.preview = false;
+            return true;
+        }
+        if let Some(tag) = self.ready().map(str::to_owned) {
+            self.reminders.dismiss(tag, skip, now());
+            self.viewed.clear();
+            self.remember();
+        }
+        !self.warning
+    }
+    pub fn options_changed(&mut self, channel: &Channel, disable: bool) {
+        if self.installing() || self.installed() {
+            return;
+        }
+        if self.channel != *channel || (disable && matches!(self.state, State::Checking)) {
+            self.rx = None;
+            self.state = State::Idle;
+            self.channel = channel.clone();
+            self.viewed.clear();
+        }
+    }
+    pub fn schedule(
+        &mut self,
+        ctx: &Context,
+        channel: &Channel,
+        start: bool,
+        daily: bool,
+        idle: bool,
+    ) {
+        if self.preview || self.installed() || self.installing() {
+            return;
+        }
+        let current = now();
+        if let Some(tag) = self.ready()
+            && self.reminders.deferred == tag
+            && self.reminders.until > current
+        {
+            ctx.request_repaint_after(std::time::Duration::from_secs(
+                (self.reminders.until - current).min(DAY) as u64,
+            ));
+        }
+        if !start && !daily {
+            return;
+        }
+        let wait = self.reminders.next(current);
+        if (start || (wait == 0 && idle))
+            && self.rx.is_none()
+            && !matches!(self.state, State::Confirm(..))
+        {
+            self.check(ctx, channel);
+        } else if daily && wait > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs(wait as u64));
+        }
+    }
+
     pub fn installed(&self) -> bool {
         matches!(self.state, State::Done(_))
     }
@@ -350,10 +525,9 @@ impl Updates {
         matches!(self.state, State::Installing)
     }
     pub fn available(&self) -> bool {
-        matches!(
-            self.state,
-            State::Ready(..) | State::Confirm(..) | State::Done(_)
-        )
+        self.preview
+            || self.installed()
+            || self.ready().is_some_and(|v| v != self.reminders.skipped)
     }
     fn start(&mut self, ctx: &Context, job: impl FnOnce() -> Result<State> + Send + 'static) {
         let (ctx, (tx, rx)) = (ctx.clone(), mpsc::channel());
@@ -367,9 +541,11 @@ impl Updates {
         });
     }
     pub fn check(&mut self, ctx: &Context, channel: &Channel) {
-        if self.rx.is_some() {
+        if self.preview || self.rx.is_some() || self.installed() || self.installing() {
             return;
         }
+        self.reminders.checked = now();
+        self.remember();
         self.state = State::Checking;
         self.channel = channel.clone();
         let sources = channel.sources();
@@ -391,6 +567,10 @@ impl Updates {
         }
     }
     pub fn panel(&mut self, ui: &mut Ui, ctx: &Context, blocked: bool, channel: &mut Channel) {
+        if self.preview {
+            line(ui, "验收示例，不连接更新服务。", 14., TEAL);
+            return;
+        }
         ui.add_enabled_ui(self.rx.is_none() && !self.installed(),|ui|{
             ui.horizontal_wrapped(|ui|{
                 ui.label("更新通道");
@@ -419,6 +599,46 @@ impl Updates {
         );
         ui.label("核验发布签名和 SHA-256，仅更新主程序并备份旧版。工程数据不会上传。");
         line(ui, REPO, 12.5, MUTED);
+        if self.warning {
+            line(ui, "提醒记录未能保存，仅在本次运行中生效。", 12.5, GOLD);
+        }
+        if let Some(t) = chrono::DateTime::from_timestamp(self.reminders.checked, 0)
+            && self.reminders.checked > 0
+        {
+            line(
+                ui,
+                &format!(
+                    "上次检查  {}",
+                    t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+                ),
+                12.5,
+                MUTED,
+            );
+        }
+        let muted = if self.reminders.until > now() && !self.reminders.deferred.is_empty() {
+            Some(format!("已推迟版本 {} 的提醒", self.reminders.deferred))
+        } else if !self.reminders.skipped.is_empty() {
+            Some(format!("已跳过版本 {}", self.reminders.skipped))
+        } else {
+            None
+        };
+        if let Some(status) = muted {
+            ui.horizontal_wrapped(|ui| {
+                line(ui, &status, 13., MUTED);
+                if ui.button("恢复提醒").clicked() {
+                    self.reminders.skipped.clear();
+                    self.reminders.deferred.clear();
+                    self.reminders.until = 0;
+                    self.remember();
+                }
+            });
+        }
+        if let Some(v) = self.ready()
+            && !self.reminders.muted(v, now())
+            && v != self.viewed
+        {
+            self.viewed = v.to_owned();
+        }
         ui.add_space(6.);
         match &self.state {
             State::Checking | State::Installing => {
@@ -471,6 +691,26 @@ impl Updates {
                     }
                 } else if confirm && ui.button("取消安装").clicked() {
                     self.state = State::Ready(r.clone(), sources.clone());
+                } else if !confirm {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("重新检查").clicked() {
+                            self.check(ctx, channel);
+                        }
+                        if let Some(v) = self.ready()
+                            && !self.reminders.muted(v, now())
+                        {
+                            if ui
+                                .button("稍后提醒")
+                                .on_hover_text("24 小时后再次提醒")
+                                .clicked()
+                            {
+                                self.dismiss_notice(false);
+                            }
+                            if ui.button("跳过此版").clicked() {
+                                self.dismiss_notice(true);
+                            }
+                        }
+                    });
                 }
             }
             State::Done(path) => {
@@ -535,6 +775,127 @@ mod tests {
                 .unwrap()
                 .success()
         );
+    }
+    fn ready(tag: &str) -> State {
+        State::Ready(
+            Release {
+                version: tag.into(),
+                bytes: 1024,
+                digest: "00".repeat(32),
+            },
+            vec![Source::Folder(PathBuf::new())],
+        )
+    }
+    #[test]
+    fn notice_is_version_scoped_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut u = Updates::load(dir.path());
+        for state in [
+            State::Idle,
+            State::Checking,
+            State::Latest("本机"),
+            State::Failed("未联网".into()),
+            ready("1.0.0"),
+            ready(VERSION),
+        ] {
+            u.state = state;
+            assert!(u.notice(true).is_none() && !u.available());
+        }
+        u.state = ready("900.1.0");
+        assert!(u.notice(false).is_none() && u.available());
+        assert_eq!(u.notice(true).as_deref(), Some("900.1.0"));
+        u.collapse_notice();
+        assert!(u.notice(true).is_none() && u.available());
+        assert!(u.dismiss_notice(false));
+        assert!(u.notice(true).is_none() && u.available());
+        let mut u = Updates::load(dir.path());
+        assert!(!u.available());
+        u.state = ready("900.1.0");
+        assert!(u.notice(true).is_none());
+        assert!(u.reminders.muted("900.1.0", u.reminders.until - 1));
+        assert!(!u.reminders.muted("900.1.0", u.reminders.until));
+        u.state = ready("900.2.0");
+        assert_eq!(u.notice(true).as_deref(), Some("900.2.0"));
+        assert!(u.dismiss_notice(true));
+        let mut u = Updates::load(dir.path());
+        u.state = ready("900.2.0");
+        assert!(u.notice(true).is_none() && !u.available());
+        u.state = ready("901.0.0");
+        assert!(u.notice(true).is_some() && u.available());
+        u.state = ready("900.2.0");
+        u.reminders.skipped.clear();
+        u.remember();
+        assert!(u.notice(true).is_some() && u.available());
+    }
+    #[test]
+    fn automatic_timer_and_offline_preview() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut u = Updates::load(dir.path());
+        let local = Channel {
+            mode: 3,
+            folder: dir.path().to_owned(),
+        };
+        u.schedule(&ctx, &local, false, false, true);
+        assert!(u.rx.is_none());
+        assert_eq!(u.reminders.next(500), 0);
+        u.inspect_notice(true);
+        u.check(&ctx, &local);
+        u.schedule(&ctx, &local, true, true, true);
+        assert!(u.notice(true).is_some());
+        assert!(u.rx.is_none() && matches!(u.state, State::Idle));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        u.inspect_notice(false);
+        u.reminders.checked = now();
+        assert_eq!(u.reminders.next(u.reminders.checked + DAY - 1), 1);
+        assert_eq!(u.reminders.next(u.reminders.checked + DAY), 0);
+        u.schedule(&ctx, &local, false, true, true);
+        assert!(u.rx.is_none());
+        u.reminders.checked -= DAY;
+        u.schedule(&ctx, &local, false, true, false);
+        assert!(u.rx.is_none());
+        u.schedule(&ctx, &local, false, true, true);
+        let result =
+            u.rx.take()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        assert!(matches!(result, State::Failed(_)));
+        u.state = result;
+        assert!(u.notice(true).is_none() && !u.available());
+        u.schedule(&ctx, &local, false, true, true);
+        assert!(u.rx.is_none());
+        let mut u = Updates::load(dir.path());
+        u.schedule(&ctx, &local, false, true, true);
+        assert!(u.rx.is_none());
+        let invalid = Reminder::decode(
+            &json!({"checked":i64::MAX,"until":i64::MAX,"skipped":"foo","deferred":VERSION}),
+            now(),
+        );
+        assert_eq!(invalid, Reminder::default());
+    }
+    #[test]
+    fn close_clears_install_confirmation_and_channel_switch_discards_results() {
+        let State::Ready(r, s) = ready("900.0.1") else {
+            unreachable!()
+        };
+        let mut u = Updates {
+            state: State::Confirm(r, s),
+            ..Default::default()
+        };
+        u.cancel_confirmation();
+        assert!(matches!(u.state, State::Ready(..)));
+        let (tx, rx) = mpsc::channel();
+        u.rx = Some(rx);
+        u.options_changed(
+            &Channel {
+                mode: 2,
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(tx.send(ready("900.0.2")).is_err());
+        assert!(!u.available() && u.notice(true).is_none());
     }
     #[test]
     fn release_guards() {

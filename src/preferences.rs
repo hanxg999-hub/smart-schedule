@@ -59,11 +59,15 @@ pub struct Config {
     pub start: View,
     pub overview: bool,
     pub compact: bool,
+    pub reduce_transparency: bool,
     pub reopen: bool,
     pub autosave: u64,
     pub format: usize,
     pub folder: PathBuf,
     pub online: bool,
+    pub periodic: bool,
+    pub notify: bool,
+    pub update_choice: bool,
     pub channel: update::Channel,
 }
 impl Default for Config {
@@ -74,11 +78,15 @@ impl Default for Config {
             start: View::Bars,
             overview: true,
             compact: false,
+            reduce_transparency: false,
             reopen: true,
             autosave: 2,
             format: 0,
             folder: PathBuf::new(),
             online: false,
+            periodic: false,
+            notify: true,
+            update_choice: false,
             channel: Default::default(),
         }
     }
@@ -92,6 +100,8 @@ impl Config {
         json!({"scale":self.scale,"start":self.start.label(),"overview":self.overview,"compact":self.compact,
             "reopen":self.reopen,"autosave":self.autosave,"format":FORMATS[self.format].0,
             "folder":self.folder.to_string_lossy(),"checkUpdates":self.online,
+            "reduceTransparency":self.reduce_transparency, "periodicUpdates":self.periodic,
+            "updateNotice":self.notify, "updateChoice":self.update_choice,
             "updateMode":self.channel.mode,"updateFolder":self.channel.folder.to_string_lossy(),
             "print":{"paper":p.paper,"padding":p.padding,"rows":p.rows,"lines":p.lines,"pixels":p.pixels,"notes":p.notes}})
     }
@@ -110,11 +120,15 @@ impl Config {
                 .unwrap_or_default(),
             overview: v["overview"] != false,
             compact: v["compact"] == true,
+            reduce_transparency: v["reduceTransparency"] == true,
             reopen: v["reopen"] != false,
             autosave: number(&v["autosave"], 2, 300, 2),
             format: FORMATS.iter().position(|p| v["format"] == p.0).unwrap_or(0),
             folder: PathBuf::from(v["folder"].as_str().unwrap_or_default()),
             online: v["checkUpdates"] == true,
+            periodic: v["periodicUpdates"] == true,
+            notify: v["updateNotice"] != false,
+            update_choice: v["updateChoice"] == true,
             channel: update::Channel {
                 mode: number(&v["updateMode"], 0, 3, 0) as usize,
                 folder: PathBuf::from(v["updateFolder"].as_str().unwrap_or_default()),
@@ -164,6 +178,28 @@ impl Preferences {
             warning,
         }
     }
+    fn choose_updates(&mut self, enabled: bool) -> Result<()> {
+        // 快捷入口只写更新选项，保留未识别字段及当前输出目录设置。
+        let mut data = if self.path.exists() {
+            storage::read_json(&self.path)?
+        } else {
+            self.current.encode()
+        };
+        if !data.is_object() {
+            return Err("请先在设置中确认软件选项。".into());
+        }
+        data["checkUpdates"] = enabled.into();
+        data["periodicUpdates"] = enabled.into();
+        data["updateChoice"] = true.into();
+        if enabled {
+            data["updateNotice"] = true.into();
+        }
+        let bytes = serde_json::to_vec_pretty(&data).map_err(|_| "设置无法保存")?;
+        storage::write_file(&self.path, &bytes)?;
+        self.current = Config::decode(&data);
+        self.edit = self.current.clone();
+        Ok(())
+    }
     fn save(&mut self) -> Result<()> {
         if !self.edit.folder.as_os_str().is_empty() && !self.edit.folder.is_dir() {
             return Err("默认输出目录不可用，请重新选择或清除。".into());
@@ -183,8 +219,91 @@ impl Preferences {
     }
 }
 impl App {
+    fn update_idle(&self) -> bool {
+        !self.closing
+            && self.modal == editor::Popup::None
+            && self.busy.is_empty()
+            && self.err.is_empty()
+    }
+    pub fn offer_update_notice(&self) -> bool {
+        !cfg!(test)
+            && self.qa.is_none()
+            && self.db.is_some()
+            && self.update_idle()
+            && self.prefs.warning.is_empty()
+            && !self.prefs.current.update_choice
+            && !self.prefs.current.online
+            && !self.prefs.current.periodic
+            && self.prefs.current.notify
+            && !self.updates.available()
+            && !self.updates.installing()
+    }
+    pub fn choose_update_notice(&mut self, enabled: bool) {
+        if !self.offer_update_notice() {
+            return;
+        }
+        if let Err(e) = self.prefs.choose_updates(enabled) {
+            self.message = format!("更新提醒设置保存失败。{}", e.1);
+            return;
+        }
+        self.message = if enabled {
+            self.poll_updates(true);
+            "已开启启动及每 24 小时检查，安装前需确认。".into()
+        } else {
+            "已保留离线设置。可在「设置 → 软件更新」中开启提醒。".into()
+        };
+    }
+    pub fn update_notice(&self) -> Option<String> {
+        if !self.update_idle() {
+            return None;
+        }
+        self.updates.notice(self.prefs.current.notify)
+    }
+    pub fn open_update_settings(&mut self) {
+        self.prefs.edit = self.prefs.current.clone();
+        self.prefs.tab = 2;
+        self.modal = editor::Popup::Preferences;
+    }
+    pub fn defer_update(&mut self, skip: bool) {
+        self.message = if !self.updates.dismiss_notice(skip) {
+            "无法保存提醒选择，本次运行仍然有效。".into()
+        } else if skip {
+            "已跳过此版本，可在软件更新中恢复。".into()
+        } else {
+            "已推迟 24 小时，可随时查看更新。".into()
+        };
+        self.ctx.request_repaint();
+    }
+    pub fn poll_updates(&mut self, startup: bool) {
+        self.updates.poll();
+        if cfg!(test) || self.qa.is_some() || self.db.is_none() || self.closing {
+            return;
+        }
+        let options = &self.prefs.current;
+        self.updates.schedule(
+            &self.ctx,
+            &options.channel,
+            startup && options.online,
+            options.periodic,
+            self.update_idle(),
+        );
+    }
+    fn update_options_changed(&mut self, old: &Config) {
+        let cfg = &self.prefs.current;
+        let on = cfg.online || cfg.periodic;
+        self.updates
+            .options_changed(&cfg.channel, !on && (old.online || old.periodic));
+        if !cfg!(test)
+            && self.qa.is_none()
+            && on
+            && (old.channel != cfg.channel || (!old.online && !old.periodic))
+        {
+            self.updates.check(&self.ctx, &cfg.channel);
+        }
+    }
     pub fn apply_preferences(&mut self, starting: bool) {
         let cfg = &self.prefs.current;
+        crate::glass::set_reduced(&self.ctx, cfg.reduce_transparency);
         if starting {
             self.style.view = cfg.start;
         }
@@ -256,6 +375,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut cfg.overview, "显示工程概览");
                             ui.checkbox(&mut cfg.compact, "紧凑行高");
+                            ui.checkbox(&mut cfg.reduce_transparency, "降低透明度");
                         });
                         ui.end_row();
                         ui.label("启动时");
@@ -342,7 +462,18 @@ impl App {
                 );
             }
             _ => {
-                ui.checkbox(&mut cfg.online, "启动时自动检查新版本（仅检查）");
+                cfg.update_choice = true;
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut cfg.online, "启动时检查更新");
+                    ui.checkbox(&mut cfg.periodic, "每 24 小时检查");
+                    ui.checkbox(&mut cfg.notify, "显示新版提醒卡片");
+                });
+                line(
+                    ui,
+                    "自动检查仅获取版本信息。关闭卡片后仍可查看顶部标记，安装需手动确认。",
+                    12.5,
+                    MUTED,
+                );
                 self.updates.panel(
                     ui,
                     &self.ctx,
@@ -368,7 +499,9 @@ impl App {
                 }
                 let change_rows = self.prefs.current.compact != self.prefs.edit.compact;
                 let height = self.style.height;
+                let prior = self.prefs.current.clone();
                 self.prefs.save()?;
+                self.update_options_changed(&prior);
                 self.apply_preferences(false);
                 if !change_rows {
                     self.style.height = height;
@@ -389,6 +522,38 @@ impl App {
 mod tests {
     use super::*;
     #[test]
+    fn update_opt_in_preserves_offline_preferences_and_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("软件设置.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(
+                &json!({"checkUpdates":false,"scale":105,"updateMode":1,"custom":45}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut p = Preferences::load(dir.path());
+        assert!(!p.current.online && !p.current.periodic);
+        assert!(p.current.notify && !p.current.reduce_transparency);
+        p.choose_updates(false).unwrap();
+        let mut p = Preferences::load(dir.path());
+        assert!(p.current.update_choice && !p.current.online && !p.current.periodic);
+        p.choose_updates(true).unwrap();
+        let p = Preferences::load(dir.path());
+        assert!(
+            p.current.online && p.current.periodic && p.current.notify && p.current.update_choice
+        );
+        assert_eq!(p.current.channel.mode, 1);
+        assert_eq!(p.current.scale, 105);
+        assert_eq!(storage::read_json(&path).unwrap()["custom"], 45);
+        let old = Config::decode(&json!({"checkUpdates":true}));
+        assert!(old.online && !old.periodic);
+        let mut bad = Preferences::load(&path);
+        assert!(bad.choose_updates(true).is_err());
+        assert!(!bad.current.online && !bad.current.periodic);
+    }
+    #[test]
     fn prefs_persist_and_validate() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = Preferences::load(dir.path());
@@ -396,6 +561,10 @@ mod tests {
         p.edit.print.lines = 7;
         p.edit.scale = 110;
         p.edit.online = true;
+        p.edit.periodic = true;
+        p.edit.notify = false;
+        p.edit.update_choice = true;
+        p.edit.reduce_transparency = true;
         p.edit.folder = dir.path().to_owned();
         p.edit.autosave = 30;
         p.edit.start = View::Slope;

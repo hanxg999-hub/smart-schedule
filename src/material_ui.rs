@@ -345,7 +345,15 @@ impl Workspace {
                     PAPER
                 })
                 .inner_margin(Margin::symmetric(12, 6))
-                .corner_radius(6)
+                .corner_radius(12)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if self.target == Some(i) {
+                        crate::glass::ACCENT
+                    } else {
+                        LINE
+                    },
+                ))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {

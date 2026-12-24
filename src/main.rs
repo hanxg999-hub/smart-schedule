@@ -9,6 +9,7 @@ mod exchange;
 mod exports;
 mod files;
 mod forms;
+mod glass;
 mod ink;
 #[cfg(test)]
 mod material_tests;
@@ -88,12 +89,15 @@ mod gates;
 mod handover;
 mod leveling;
 mod limits;
+mod mobilization;
+mod mobilization_ui;
 mod optimize;
 mod rates;
 mod resource_input;
 mod resource_ui;
 mod resources;
 mod submittals;
+mod turnover;
 const APP: &str = "智能进度计划";
 fn run(args: &[String], started: Instant) -> Result<()> {
     let root = std::env::current_exe()?.parent().unwrap().to_path_buf();

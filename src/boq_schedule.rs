@@ -20,11 +20,23 @@ pub(crate) enum Stage {
 fn any(s: &str, words: &[&str]) -> bool {
     words.iter().any(|w| s.contains(w))
 }
+// 章名只是复核时的暂分，不能据此隔断道路与管网、场地与房建之间的接口。
+fn area(r: &Row) -> &str {
+    r.boq
+        .first()
+        .filter(|b| b["siteAreaFromChapter"] != true)
+        .map(|b| s(&b["siteArea"]).trim())
+        .unwrap_or_default()
+}
+fn same_area(a: &Row, b: &Row) -> bool {
+    area(a).is_empty() || area(b).is_empty() || area(a) == area(b)
+}
 pub(crate) fn stage(r: &Row) -> Stage {
     let path = r.boq.first().map(|x| s(&x["path"])).unwrap_or_default();
+    let site = area(r);
     let top = path
         .split(" / ")
-        .next()
+        .find(|x| site.is_empty() || *x != site)
         .filter(|x| !x.is_empty())
         .unwrap_or(&r.group);
     let division = r
@@ -51,7 +63,25 @@ pub(crate) fn stage(r: &Row) -> Stage {
         || any(top, &["暖通", "机电安装", "设备安装", "供电照明"])
     {
         Stage::Installation
-    } else if any(top, &["建筑物", "房建", "土建", "建筑工程"]) || r.group.contains("土建工程")
+    } else if any(top, &["建筑物", "房建", "土建", "建筑工程"])
+        || r.group.contains("土建工程")
+        || r.boq.first().is_some_and(|b| {
+            any(
+                s(&b["siteBuilding"]),
+                &[
+                    "楼",
+                    "栋",
+                    "厂房",
+                    "泵房",
+                    "仓库",
+                    "门房",
+                    "变电所",
+                    "转运站",
+                    "货棚",
+                    "车间",
+                ],
+            )
+        })
     {
         Stage::Building
     } else {
@@ -92,9 +122,9 @@ pub fn connect(d: &mut Draft) {
     let mut first = HashSet::new();
     let mut ends = BTreeMap::new();
     let mut frame = HashMap::new();
-    let mut release = None;
-    let mut trench = None;
-    let mut backfill = None;
+    let mut release = BTreeMap::new();
+    let mut trench = BTreeMap::new();
+    let mut backfill = BTreeMap::new();
     let mut cast = Vec::new();
     let mut steel = Vec::new();
     for (i, r) in d
@@ -107,10 +137,10 @@ pub fn connect(d: &mut Draft) {
         if stage(r) == Stage::Underground && (r.group.contains("沟槽") || r.name.contains("沟槽"))
         {
             if r.name.contains("开挖") {
-                trench = Some(i)
+                trench.insert(area(r), i);
             }
             if r.name.contains("回填") {
-                backfill = Some(i)
+                backfill.insert(area(r), i);
             }
         }
         if stage(r) == Stage::Building && r.name.contains("桩基") {
@@ -126,7 +156,7 @@ pub fn connect(d: &mut Draft) {
             && any(&r.name, &["回填", "填筑", "场地平整", "陆域形成"])
             && !r.name.contains("种植土")
         {
-            release = Some(i);
+            release.insert(area(r), i);
         }
     }
     let mut links = Vec::new();
@@ -145,6 +175,8 @@ pub fn connect(d: &mut Draft) {
             target = Stage::Installation;
         }
         let mut pred = Vec::new();
+        let trench = trench.get(area(r)).or_else(|| trench.get("")).copied();
+        let release = release.get(area(r)).or_else(|| release.get("")).copied();
         match target {
             Stage::Underground if trench.is_some_and(|j| d.rows[j].group != r.group) => {
                 pred.extend(trench)
@@ -172,7 +204,7 @@ pub fn connect(d: &mut Draft) {
             }
             _ => {}
         }
-        pred.retain(|&j| j != i && d.rows[j].group != r.group);
+        pred.retain(|&j| j != i && d.rows[j].group != r.group && same_area(r, &d.rows[j]));
         if !pred.is_empty() {
             links.push((
                 i,
@@ -183,23 +215,27 @@ pub fn connect(d: &mut Draft) {
             ));
         }
     }
-    if let (Some(a), Some(b)) = (trench, backfill)
-        && d.rows[a].group == d.rows[b].group
-        && !d.rows[b].manual
-        && d.rows[b].link.is_empty()
-        && d.rows[b].pre == d.rows[a].id
-    {
-        let pipes = ends
-            .values()
-            .copied()
-            .filter(|&j| {
-                stage(&d.rows[j]) == Stage::Underground && d.rows[j].group != d.rows[b].group
-            })
-            .map(|i| d.rows[i].id.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        if !pipes.is_empty() {
-            links.push((b, pipes))
+    for (site, b) in backfill {
+        if let Some(&a) = trench.get(site)
+            && d.rows[a].group == d.rows[b].group
+            && !d.rows[b].manual
+            && d.rows[b].link.is_empty()
+            && d.rows[b].pre == d.rows[a].id
+        {
+            let pipes = ends
+                .values()
+                .copied()
+                .filter(|&j| {
+                    stage(&d.rows[j]) == Stage::Underground
+                        && d.rows[j].group != d.rows[b].group
+                        && same_area(&d.rows[b], &d.rows[j])
+                })
+                .map(|i| d.rows[i].id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            if !pipes.is_empty() {
+                links.push((b, pipes))
+            }
         }
     }
     if links.is_empty() {
@@ -364,4 +400,45 @@ pub fn fit(d: &mut Draft, p: &Plan, due: NaiveDate, pending: &[(usize, i64)]) ->
         );
     }
     Ok(())
+}
+
+#[test]
+fn explicit_sites_keep_independent_handover_and_underground_fronts() {
+    let mut d = Draft {
+        title: "工作面复核".into(),
+        start: "2027-01-01".into(),
+        ..Default::default()
+    };
+    for site in ["甲区", "乙区"] {
+        for (group, chapter, name) in [
+            ("场平", "场地平整", "土方回填"),
+            ("主楼", "房建工程", "桩基工程"),
+            ("沟槽", "地下管网", "沟槽开挖"),
+            ("管道", "地下管网", "管道安装"),
+            ("沟槽", "地下管网", "沟槽回填"),
+            ("面层", "道路工程", "面层铺筑"),
+        ] {
+            let mut r = Row::empty(d.rows.len());
+            r.name = name.into();
+            r.group = format!("{site} / {group}");
+            r.days = "1".into();
+            r.boq
+                .push(crate::json!({"path":chapter,"siteArea":site,"siteBuilding":group}));
+            if name == "沟槽回填" {
+                r.pre = d.rows[d.rows.len() - 2].id.clone();
+            }
+            d.rows.push(r);
+        }
+    }
+    connect(&mut d);
+    for n in [0, 6] {
+        assert_eq!(d.rows[n + 1].pre, d.rows[n].id);
+        assert_eq!(d.rows[n + 3].pre, d.rows[n + 2].id);
+        assert_eq!(d.rows[n + 4].pre, d.rows[n + 3].id);
+        let pre = d.rows[n + 5].pre.split(',').collect::<Vec<_>>();
+        assert_eq!(pre.len(), 3);
+        for i in [0, 3, 4] {
+            assert!(pre.contains(&d.rows[n + i].id.as_str()));
+        }
+    }
 }
