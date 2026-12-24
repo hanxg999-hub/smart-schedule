@@ -14,19 +14,27 @@ fn main() {
     let mut rgba = Vec::new();
     for y in 0..n {
         for x in 0..n {
-            let visible = (x as i32 - x.clamp(13, 50) as i32).pow(2)
-                + (y as i32 - y.clamp(13, 50) as i32).pow(2)
-                <= 169;
-            let fill = ((12..20).contains(&y) && (10..36).contains(&x))
-                || ((28..36).contains(&y) && (20..54).contains(&x))
-                || ((44..52).contains(&y) && (34..54).contains(&x));
-            let p = if !visible {
-                [0_u8; 4]
-            } else if fill {
-                [247, 255, 254, 255]
-            } else {
-                [0, 115 + (63 - y) as u8 / 2, 133, 255]
-            };
+            // 共用高光、轮廓及三条横道，任务栏、窗口和工具栏使用相同图标。
+            let u = x as f32 + 0.5;
+            let v = y as f32 + 0.5;
+            let distance =
+                ((u - u.clamp(16., 48.)).powi(2) + (v - v.clamp(16., 48.)).powi(2)).sqrt();
+            let cover = (16.25 - distance).clamp(0., 1.);
+            let bar = [(14., 33., 17.), (23., 49., 32.), (33., 49., 47.)]
+                .into_iter()
+                .map(|(a, b, h)| {
+                    (4.35 - ((u - u.clamp(a, b)).powi(2) + (v - h).powi(2)).sqrt()).clamp(0., 1.)
+                })
+                .fold(0f32, f32::max);
+            let t = (u + v) / 128.;
+            let shine = (1. - (v / 35.)).max(0.) * 0.17 + (1. - (v - 5.).abs() / 4.).max(0.) * 0.14;
+            let c = |n: f32| (n + (255. - n) * (bar + (1. - bar) * shine)) as u8;
+            let p = [
+                c(3. + t * 16.),
+                c(197. - 126. * t),
+                c(206. + 41. * t),
+                (255. * cover) as u8,
+            ];
             rgba.extend_from_slice(&p)
         }
     }
@@ -58,8 +66,8 @@ fn main() {
     let rc = r#"#pragma code_page(65001)
 1 ICON "app.ico"
 1 VERSIONINFO
- FILEVERSION 6,10,0,0
- PRODUCTVERSION 6,10,0,0
+ FILEVERSION 6,12,0,0
+ PRODUCTVERSION 6,12,0,0
  FILEOS 0x40004L
  FILETYPE 0x1L
 BEGIN
@@ -68,9 +76,9 @@ BEGIN
   BLOCK "080404b0"
   BEGIN
    VALUE "FileDescription", "智能进度计划\0"
-   VALUE "FileVersion", "6.10.0\0"
+   VALUE "FileVersion", "6.12.0\0"
    VALUE "ProductName", "智能进度计划\0"
-   VALUE "ProductVersion", "6.10.0\0"
+   VALUE "ProductVersion", "6.12.0\0"
    VALUE "OriginalFilename", "智能进度计划.exe\0"
   END
  END
