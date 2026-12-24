@@ -143,7 +143,7 @@ impl Capture {
                     self.mode = "fast".into()
                 }
             }
-            if (self.mode == "fast" && self.idx >= 1) || self.idx >= 17 {
+            if (self.mode == "fast" && self.idx >= 1) || self.idx >= 19 {
                 let v = json!({"render":app.render,"first_frame_ms":self.first,"screens":self.stats,"benchmarks":self.benchmarks});
                 fs::write(
                     self.out.join("window.json"),
@@ -197,9 +197,20 @@ impl Capture {
                 }
                 15 | 16 => {
                     app.modal = editor::Popup::Ai;
+                    app.docs.active = false;
                     app.ai.example();
                     if self.idx == 16 {
                         app.ai.preview(app.ai.line_rows().unwrap(), false);
+                    }
+                }
+                17 | 18 => {
+                    app.modal = editor::Popup::Ai;
+                    app.docs.active = true;
+                    if self.idx == 18 {
+                        let d = crate::materials::example().unwrap();
+                        let data = serde_json::to_vec_pretty(&d.project().unwrap()).unwrap();
+                        files::write_new(&self.out.join("三份资料试排.json"), &data).unwrap();
+                        app.docs.open(d);
                     }
                 }
                 _ => {}

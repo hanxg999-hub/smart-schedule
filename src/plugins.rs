@@ -75,7 +75,7 @@ pub fn extension(root: &Path, kind: &str, p: &V) -> Result<V> {
     let _lock = EXT
         .try_lock()
         .map_err(|_| ApiError(409, "本机扩展忙，请稍后再试".into()))?;
-    if status(root)[if matches!(kind, "schedule" | "generate") {
+    if status(root)[if matches!(kind, "schedule" | "generate" | "extract") {
         "available"
     } else {
         "ocr"

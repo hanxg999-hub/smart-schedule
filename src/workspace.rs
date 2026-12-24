@@ -31,7 +31,7 @@ impl App {
                             .color(WHITE),
                     );
                     ui.add_space(8.);
-                    line(ui, "6.3", 13., rgb(0x8ed0d2));
+                    line(ui, "6.4", 13., rgb(0x8ed0d2));
                     ui.add_space(13.);
                     let sep = ui.cursor().min.x;
                     ui.painter()

@@ -1,14 +1,14 @@
 //! 本机清单读取。保留页、表和行位置。仅明确的工作日工期能直接填入排程。
 use crate::{MB, Result, exports};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use calamine::{Data, Reader, Xlsx};
+use calamine::{Data, Reader, Xls, Xlsx};
 use lantu::project::text;
 use regex::Regex;
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
-    io::Cursor,
+    io::{Cursor, Read},
     sync::LazyLock,
 };
 
@@ -38,15 +38,15 @@ pattern!(
 );
 pattern!(
     QTY,
-    r"(?i)(\d[\d,]*(?:\.\d+)?)\s*(立方米|平方米|延米|m[³²32]|m|t|吨|根|座|处|套|米|方|组|片|台)"
+    r"(?i)(\d[\d,]*(?:\.\d+)?)\s*(立方米|平方米|延米|公里|公顷|千克|km|kg|m[³²32]|㎡|㎥|m|t|吨|根|座|处|套|米|方|组|片|台|榀|跨|艘|项)"
 );
 pattern!(
     DUR,
-    r"(?:计划|核定|设计|预计)?(?:工期|历时|持续)\s*[：:=为约]?\s*(\d+(?:\.\d+)?)\s*(?:个)?\s*(工作日|日历天|日历日|自然日|天|日)"
+    r"(?:计划|核定|设计|预计)?(?:工期|历时|持续时间|持续|用时)\s*[：:=为约]?\s*(\d+(?:\.\d+)?)\s*(?:个)?\s*(工作日|日历天|日历日|自然日|天|日)"
 );
 pattern!(
     CAP,
-    r"(?:每日有效产能|有效日产能|日产能|日产量|日工效)\s*[：:=为]?\s*(\d+(?:\.\d+)?)"
+    r"(?:每日有效产能|有效日产能|每日产能|日产能|日产量|日工效|每天完成|每日完成|日完成量)\s*[：:=为]?\s*(\d[\d,]*(?:\.\d+)?)"
 );
 pattern!(OWNER, r"(?:班组|资源|责任人)\s*[：:=]\s*([^；;｜|，。]+)");
 pattern!(
@@ -126,6 +126,7 @@ struct Sheet {
     calendar: bool,
 }
 struct Doc {
+    planning: bool,
     id: String,
     name: String,
     sources: Vec<V>,
@@ -139,6 +140,7 @@ type Fields = HashMap<String, String>;
 impl Doc {
     fn new(name: &str, bytes: &[u8]) -> Self {
         Self {
+            planning: false,
             id: hash(bytes)[..16].into(),
             name: shorten(name, 220),
             sources: vec![],
@@ -161,11 +163,12 @@ impl Doc {
                 self.deadlines.insert(d);
             }
         }
-        if self.notes.len() < 160 {
+        let limit = if self.planning { 25000 } else { 160 };
+        if self.notes.len() < limit {
             self.notes.push(src)
         } else {
             self.warnings
-                .insert("资料摘录仅展示前 160 条，请按章节复核原文。".into());
+                .insert(format!("资料摘录仅展示前 {limit} 条，请按章节复核原文。"));
         }
     }
     fn item(&mut self, mut src: V, fields: Fields, calendar: bool) -> Result<()> {
@@ -211,6 +214,24 @@ impl Doc {
                 }
             }
         }
+        if self.planning {
+            let raw = get("duration");
+            if calendar || raw.contains("日历") || raw.contains("自然日") {
+                let days = ["日历天", "日历日", "自然日"]
+                    .iter()
+                    .find_map(|k| raw.strip_suffix(k))
+                    .unwrap_or(raw);
+                src["calendarDays"] = number(days).into();
+            }
+            if src["quantity"].is_null()
+                && let Some(q) = QTY.captures(get("quantity"))
+                && q.get(0).is_some_and(|m| m.as_str() == get("quantity"))
+                && (get("unit").is_empty() || get("unit") == &q[2])
+            {
+                src["quantity"] = number(&q[1]).into();
+                src["unit"] = q[2].into();
+            }
+        }
         src["deadline"] = day(get("deadline")).into();
         src["review"] = reviews.into();
         self.sources.push(src);
@@ -221,7 +242,11 @@ impl Doc {
         if raw.is_empty() || raw.chars().all(|c| c.is_ascii_digit()) {
             return Ok(());
         }
-        let qty = QTY.captures(raw);
+        let qty = QTY.captures_iter(raw).find(|q| {
+            let m = q.get(0).unwrap();
+            !raw[m.end()..].starts_with(|c: char| c.is_ascii_alphabetic())
+                && !raw[..m.start()].ends_with(['-', '−'])
+        });
         let dur = DUR.captures(raw);
         let cap = CAP.captures(raw);
         let first = [&qty, &dur, &cap]
@@ -231,6 +256,7 @@ impl Doc {
             .unwrap_or(0);
         let name = raw[..first]
             .trim_matches(|c: char| c.is_whitespace() || " ，,:：|｜;；。".contains(c))
+            .trim_end_matches(['为', '约'])
             .trim_end_matches("工程量")
             .trim();
         if name.chars().count() < 2
@@ -302,6 +328,9 @@ impl Doc {
                 .collect::<String>()
                 .to_lowercase();
             if let Some(k) = ALIASES.get(&label) {
+                if label == "序号" && map.contains_key(k) {
+                    continue;
+                }
                 map.insert(k.to_owned(), c);
             }
         }
@@ -317,6 +346,32 @@ impl Doc {
             return Ok(());
         }
         let src = self.evidence(&nonempty.join(" ｜ "), sheet, row, page);
+        if self.planning
+            && table.cols.is_empty()
+            && nonempty.len() >= 2
+            && matches!(
+                nonempty[0].trim_end_matches(['：', ':']),
+                "工程名称"
+                    | "项目名称"
+                    | "标段名称"
+                    | "工期"
+                    | "计划工期"
+                    | "总工期"
+                    | "开工日期"
+                    | "完工日期"
+                    | "计划开工日期"
+                    | "计划竣工日期"
+                    | "合同工期"
+                    | "竣工日期"
+                    | "工期要求"
+                    | "施工顺序"
+                    | "施工流程"
+                    | "主要工序"
+            )
+        {
+            self.note(self.evidence(&nonempty.join("："), sheet, row, page));
+            return Ok(());
+        }
         if table.cols.is_empty() {
             return self.line(src);
         }
@@ -328,6 +383,10 @@ impl Doc {
         if f["name"].is_empty() || nonempty.len() == 1 {
             self.note(src);
             return Ok(());
+        }
+        let mut src = src;
+        if self.planning {
+            src["structured"] = true.into();
         }
         self.item(src, f, table.calendar)
     }
@@ -343,8 +402,11 @@ impl Doc {
                 return Err("Excel 展开后超过 120 MB，请拆分清单".into());
             }
         }
-        let mut book: Xlsx<_> =
+        let book: Xlsx<_> =
             Xlsx::new(Cursor::new(bytes)).map_err(|_| "无法读取 XLSX，请检查文件和加密状态")?;
+        self.workbook(book)
+    }
+    fn workbook<'a>(&mut self, mut book: impl Reader<Cursor<&'a [u8]>>) -> Result<()> {
         for sheet in book.sheet_names() {
             let range = book
                 .worksheet_range(&sheet)
@@ -363,6 +425,76 @@ impl Doc {
                     })
                     .collect();
                 self.row(&mut table, values, &sheet, i + start + 1, None)?;
+            }
+        }
+        Ok(())
+    }
+    fn docx(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut zip =
+            zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "DOCX 文件无效或已加密")?;
+        let mut xml = String::new();
+        let limit = 64 * MB;
+        zip.by_name("word/document.xml")
+            .map_err(|_| "缺少 Word 正文")?
+            .take(limit as u64 + 1)
+            .read_to_string(&mut xml)?;
+        if xml.len() > limit {
+            return Err("Word 正文展开后超过 64 MB，请按章节拆分".into());
+        }
+        let tree =
+            roxmltree::Document::parse(&xml).map_err(|_| "Word 正文无法解析，请另存为 DOCX")?;
+        let tag = |node: roxmltree::Node<'_, '_>, name: &str| {
+            node.is_element() && node.tag_name().name() == name
+        };
+        let content = |node: roxmltree::Node<'_, '_>| {
+            let mut out = String::new();
+            for n in node.descendants().filter(|n| n.is_element()) {
+                if tag(n, "t") {
+                    out.push_str(n.text().unwrap_or(""))
+                }
+                if tag(n, "tab") || tag(n, "br") {
+                    out.push(' ')
+                }
+            }
+            out.trim().to_string()
+        };
+        let (mut para, mut table_no) = (0, 0);
+        for n in tree.descendants().filter(|n| {
+            (tag(*n, "p") || tag(*n, "tbl"))
+                && !n
+                    .ancestors()
+                    .skip(1)
+                    .any(|a| tag(a, "tbl") || tag(a, "p") || tag(a, "del"))
+        }) {
+            if tag(n, "tbl") {
+                table_no += 1;
+                let mut header = Sheet::default();
+                for (i, row) in n.children().filter(|r| tag(*r, "tr")).enumerate() {
+                    let mut values = vec![];
+                    for cell in row.children().filter(|c| tag(*c, "tc")) {
+                        values.push(content(cell));
+                        let span = cell
+                            .children()
+                            .find(|c| tag(*c, "tcPr"))
+                            .and_then(|p| p.children().find(|c| tag(*c, "gridSpan")))
+                            .and_then(|c| c.attributes().find(|a| a.name() == "val"))
+                            .and_then(|v| v.value().parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 256);
+                        values.extend((1..span).map(|_| String::new()));
+                    }
+                    self.row(&mut header, values, &format!("表{table_no}"), i + 1, None)?;
+                }
+            } else {
+                para += 1;
+                let raw = content(n);
+                for part in raw
+                    .split(['。', '；', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.line(self.evidence(part, "正文", para, None))?;
+                }
             }
         }
         Ok(())
@@ -410,6 +542,16 @@ impl Doc {
             }
         } else {
             for (i, s) in decoded.lines().enumerate() {
+                if self.planning && table.cols.is_empty() && s.contains(['。', '；']) {
+                    for part in s
+                        .split(['。', '；'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.line(self.evidence(part, "", i + 1, None))?;
+                    }
+                    continue;
+                }
                 self.row(
                     &mut table,
                     SEP.split(s.trim()).map(String::from).collect(),
@@ -441,6 +583,16 @@ impl Doc {
             }
             let mut table = Sheet::default();
             for (j, line) in s.lines().enumerate() {
+                if self.planning && table.cols.is_empty() && line.contains(['。', '；']) {
+                    for part in line
+                        .split(['。', '；'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.line(self.evidence(part, "", j + 1, Some(i)))?;
+                    }
+                    continue;
+                }
                 self.row(
                     &mut table,
                     SEP.split(line.trim()).map(String::from).collect(),
@@ -475,6 +627,25 @@ pub fn sample() -> Result<V> {
         )?;
     }
     doc.note(doc.evidence(NOTE, "编制要求", 2, None));
+    Ok(doc.finish())
+}
+pub fn material(name: &str, bytes: &[u8]) -> Result<V> {
+    if bytes.is_empty() || bytes.len() > 96 * MB {
+        return Err("文件为空或超过 96 MB，请按章节拆分".into());
+    }
+    let mut doc = Doc::new(name, bytes);
+    doc.planning = true;
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "docx" => doc.docx(bytes)?,
+        "xls" => {
+            doc.workbook(Xls::new(Cursor::new(bytes)).map_err(|_| "XLS 无法读取，请另存为 XLSX")?)?
+        }
+        "xlsx" | "xlsm" => doc.xlsx(bytes)?,
+        "csv" | "txt" | "tsv" | "md" => doc.txt(bytes, &ext)?,
+        "pdf" => doc.pdf(bytes)?,
+        _ => return Err("请将旧 Word 另存为 DOCX，或选择 Excel、CSV、TXT、MD、PDF。".into()),
+    }
     Ok(doc.finish())
 }
 pub fn parse(v: V) -> Result<V> {

@@ -49,6 +49,7 @@ pub enum Reply {
     Bill(V),
     Model(V),
     Ai(Vec<ai::Row>, bool),
+    Materials(Box<crate::materials::Draft>),
 }
 pub struct App {
     pub ctx: Context,
@@ -76,6 +77,7 @@ pub struct App {
     pub setup: Setup,
     pub bill: Bill,
     pub ai: ai::Composer,
+    pub docs: crate::material_ui::Workspace,
     pub lib: V,
     pub drafts: V,
     pub browse_drafts: bool,
@@ -182,6 +184,7 @@ impl App {
             setup: Setup::default(),
             bill: Bill::default(),
             ai: ai::Composer::default(),
+            docs: Default::default(),
             lib: V::Null,
             drafts: V::Null,
             browse_drafts: false,
@@ -305,6 +308,10 @@ impl App {
                 }
                 Ok(Reply::Ai(rows, model)) => {
                     self.ai.preview(rows, model);
+                    self.modal = Popup::Ai;
+                }
+                Ok(Reply::Materials(data)) => {
+                    self.docs.open(*data);
                     self.modal = Popup::Ai;
                 }
                 Ok(Reply::Model(v)) => {
@@ -489,6 +496,7 @@ impl App {
                     self.mark();
                     self.message = "已另建试排计划，请核对工期、资源及搭接关系后保存。".into();
                     self.ai = ai::Composer::default();
+                    self.docs = Default::default();
                 }
                 Err(e) => {
                     self.modal = Popup::Ai;
@@ -829,6 +837,86 @@ mod tests {
                 modifiers,
             )
         }
+    }
+    #[test]
+    fn material_plan_five_views_and_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        c_ui::configure(&ctx);
+        let mut a = App::with_context(
+            ctx.clone(),
+            dir.path().into(),
+            dir.path().into(),
+            Instant::now(),
+            None,
+            None,
+            String::new(),
+        );
+        idle(&mut a);
+        let click = |a: &mut App, label: &str| {
+            let mut point = None;
+            for _ in 0..4 {
+                let raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1460., 876.))),
+                    ..Default::default()
+                };
+                for shape in ctx.run(raw, |c| a.render_frame(c)).shapes {
+                    if let egui::epaint::Shape::Text(t) = shape.shape
+                        && t.galley.text() == label
+                    {
+                        point = Some(t.visual_bounding_rect().center());
+                    }
+                }
+            }
+            let p = point.unwrap_or_else(|| panic!("未显示 {label} {}", a.err));
+            for pressed in [None, Some(true), Some(false)] {
+                pointer(a, p.x, p.y, pressed);
+            }
+            idle(a);
+        };
+        let original = a.plan.data.raw();
+        click(&mut a, "AI 生成计划");
+        click(&mut a, "查看三份资料示例");
+        assert_eq!(a.plan.data.raw(), original);
+        click(&mut a, "确认并新建工程");
+        assert!(a.modal == Popup::None, "{}", a.err);
+        assert_eq!(a.plan.len(), 7);
+        let inspect = |a: &mut App, total| {
+            for view in VIEWS {
+                a.set_view(view);
+                idle(a);
+                assert_eq!(a.plan.calc.duration, total);
+                assert_eq!(a.plan.calc.times[6].ef, total);
+                assert!(a.err.is_empty(), "{}", a.err);
+                if view == View::Net {
+                    let graph = a.plan.graph().unwrap();
+                    assert_eq!(graph.times[graph.ends[6].1], total);
+                }
+                if view.chart() {
+                    let curves = a.curves.as_ref().unwrap();
+                    assert_eq!(curves.model, Curves::new(&a.plan, &a.style).model);
+                    assert!(!curves.paths.is_empty());
+                }
+            }
+        };
+        inspect(&mut a, 15);
+        let mut edit = Task::new(&a.plan, Some(1), false);
+        edit.days = "8".into();
+        edit.fields[0] = "2400".into();
+        a.apply(edit.apply(&a.plan).unwrap(), Some(1)).unwrap();
+        inspect(&mut a, 19);
+        a.undo(false);
+        inspect(&mut a, 15);
+        a.undo(true);
+        inspect(&mut a, 19);
+        key(&mut a, Key::S, true);
+        idle(&mut a);
+        let saved = a.db.as_ref().unwrap().current().unwrap();
+        let (p, _) = Plan::open(saved["project"].clone(), false).unwrap();
+        assert_eq!(p.calc.duration, 19);
+        assert_eq!(p.row(1)["quantity"].as_f64(), Some(2400.));
+        assert!(s(&p.row(1)["source"]["references"][0]).contains("演示清单.csv"));
+        assert_eq!(p.row(5)["predecessors"][0]["type"], "SS");
     }
     #[test]
     fn slope_count_keyboard_and_save() {

@@ -272,11 +272,26 @@ impl Composer {
 }
 impl App {
     pub fn ai_dialog(&mut self, ui: &mut Ui) -> Result<()> {
-        heading(
-            ui,
-            "AI 生成进度计划",
-            "本机离线推理，生成可编辑的试排草案。确认后另建工程。",
-        );
+        ui.add_enabled_ui(self.busy.is_empty(), |ui| {
+            ui.horizontal(|ui| {
+                line(ui, "AI 生成进度计划", 20., NAVY);
+                ui.add_space(10.);
+                let changed = ui
+                    .selectable_value(&mut self.docs.active, true, "导入工程资料")
+                    .changed();
+                if ui
+                    .selectable_value(&mut self.docs.active, false, "快速生成")
+                    .changed()
+                    || changed
+                {
+                    self.err.clear()
+                }
+            })
+        });
+        ui.separator();
+        if self.docs.active {
+            return self.materials_dialog(ui);
+        }
         let a = &mut self.ai;
         if !a.editing {
             self.err.clear();
@@ -315,7 +330,7 @@ impl App {
             ui.label("施工范围和顺序要求");
             ui.add(TextEdit::multiline(&mut a.scope).desired_width(ui.available_width()-12.).desired_rows(6)
                 .hint_text("例如  码头引桥施工，先完成桩基和横梁，再架设预制梁板，最后进行桥面铺装和交工验收。"));
-            ui.label("AI 建议工序顺序与相对权重。初排按单线顺序分配目标工作日，具体工期和搭接可在下一步修改。已有明确工期或工程量的清单请使用「清单编排」。");
+            ui.label("AI 建议工序顺序与相对权重。初排按单线顺序分配目标工作日，具体工期和搭接可在下一步修改。已有清单、招标文件或施组请使用「导入工程资料」。");
             ui.add_space(5.);
             if ready {line(ui,"本机模型已就绪    Qwen2.5-1.5B    ·    不上传工程资料",13.,TEAL);}
             else {ui.colored_label(GOLD,"未检测到模型。请将发行页的「离线扩展」文件夹放在程序旁。也可按行试排，每行一个工序名。");}

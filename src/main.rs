@@ -9,6 +9,10 @@ mod exports;
 mod files;
 mod forms;
 mod ink;
+mod materials;
+mod material_ui;
+#[cfg(test)]
+mod material_tests;
 mod plan;
 mod picker;
 mod preferences;

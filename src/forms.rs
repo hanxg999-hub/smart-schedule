@@ -219,6 +219,9 @@ impl Task {
             field(ui, "note", &mut self.fields[6], 570., "");
         });
         if !self.insert {
+            if let Some(refs)=p.row(self.index)["source"]["references"].as_array() && !refs.is_empty(){
+                ui.collapsing("查看编排原文",|ui|{for v in refs{ui.label(s(v));}});
+            }
             let z = p.calc.times[self.index];
             let s = &p.calc.days;
             line(
@@ -551,6 +554,7 @@ impl App {
             Popup::Editor => 710.,
             Popup::Library => 690.,
             Popup::Bill => (c.screen_rect().width() - 110.).min(1160.),
+            Popup::Ai if self.docs.active => (c.screen_rect().width() - 88.).min(1120.),
             Popup::Ai => (c.screen_rect().width() - 88.).min(780.),
             Popup::Guard | Popup::Delete => 495.,
             _ => 614.,
