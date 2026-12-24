@@ -58,8 +58,8 @@ fn main() {
     let rc = r#"#pragma code_page(65001)
 1 ICON "app.ico"
 1 VERSIONINFO
- FILEVERSION 6,3,0,0
- PRODUCTVERSION 6,3,0,0
+ FILEVERSION 6,4,0,0
+ PRODUCTVERSION 6,4,0,0
  FILEOS 0x40004L
  FILETYPE 0x1L
 BEGIN
@@ -68,9 +68,9 @@ BEGIN
   BLOCK "080404b0"
   BEGIN
    VALUE "FileDescription", "智能进度计划\0"
-   VALUE "FileVersion", "6.3.0\0"
+   VALUE "FileVersion", "6.4.0\0"
    VALUE "ProductName", "智能进度计划\0"
-   VALUE "ProductVersion", "6.3.0\0"
+   VALUE "ProductVersion", "6.4.0\0"
    VALUE "OriginalFilename", "智能进度计划.exe\0"
   END
  END

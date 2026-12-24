@@ -1,10 +1,10 @@
-# 智能进度计划 6.3.0 桌面版源码
+# 智能进度计划 6.4.0 桌面版源码
 
 适用 Windows x64。日常操作、键盘命令、迁移与恢复见 [使用说明](使用说明.md)。主程序为 Rust GUI 子系统应用，窗口、对话框、绘图、交互和排程直接在本机执行。没有 HTTP 入口和前端打包步骤。MPP 桥接组件和可选离线扩展分别随便携包和扩展包提供。
 
 ## 获取与更新
 
-在 [6.3.0 发行页](https://github.com/hanxg999-hub/smart-schedule/releases/tag/v6.3.0) 获取 Windows x64 便携版，解压到可写目录后打开 **智能进度计划.exe**。旧版可以继续独立使用。先用 JSON 交换工程并保留原件。可选 OCR 和模型功能沿用 [6.0 离线扩展](https://github.com/hanxg999-hub/smart-schedule/releases/download/v6.0.0/SmartSchedule-v6.0.0-offline.zip)，将其中的「离线扩展」放在新版 EXE 旁即可。
+在 [6.4.0 发行页](https://github.com/hanxg999-hub/smart-schedule/releases/tag/v6.4.0) 获取 Windows x64 便携版，解压到可写目录后打开 **智能进度计划.exe**。已有 6.3.0 的用户也可以在「设置 → 软件更新」中升级。旧版可以继续独立使用。先用 JSON 交换工程并保留原件。可选 OCR 和模型功能沿用 [6.0 离线扩展](https://github.com/hanxg999-hub/smart-schedule/releases/download/v6.0.0/SmartSchedule-v6.0.0-offline.zip)，将其中的「离线扩展」放在新版 EXE 旁即可。
 
 | 视图 | 常用操作 |
 | --- | --- |
@@ -18,7 +18,11 @@
 
 ## AI 生成进度计划
 
-在「AI 生成计划」输入工程名称、开工日期、目标工作日和施工范围。本机 Qwen 模型分解 3 至 20 项主要工序。软件按建议权重分配工作日，初排按顺序串联。可调整名称、工期、搭接关系，核对完工日和关键工作后另建工程。不具备离线扩展时可用「按行试排」。已有工期和工程量的原始清单优先通过「清单编排」导入核定。
+选择「AI 生成计划 → 导入工程资料」，可分批选取工程量清单、招标文件和施工组织设计。支持 XLSX、XLSM、XLS、CSV、TSV、DOCX、PDF、TXT 和 MD。无需准备资料即可点击「查看三份资料示例」体验。
+
+- 本机读取清单工程量、起止日期、目标日历天数、工期、产能、施工段和紧前关系。原文有冲突时保留出处并提示。可选本机 Qwen 对关键段落补提工序名称，候选须能在原文定位。模型不填工程量、工效和日期。
+- 支持分区平行、分段流水、交叉搭接和顺序施工。草案可增减工作、编辑工期和关系、查看来源。缺少工期依据时标为暂列，可选「按目标暂排」。复核后另建工程，五个视图共用同一份排程。需结合施工条件核定资源、技术间歇和合同节点。
+- 「快速生成」保留文字描述分解 3 至 20 项工序以及按行试排。没有离线扩展时仍可使用资料规则识别和按行试排。
 
 ## 维护发布
 
@@ -47,7 +51,7 @@ cargo test --release --locked --bin smart-schedule update::tests::public_release
 
 ## 代码结构
 
-- src/ai.rs 和 src/离线扩展入口.py 负责本机工序分解、试排与审阅。src/picker.rs、preferences.rs 和 update.rs 负责工序选择、软件设置和签名更新。
+- src/materials.rs 负责原文匹配、工期与关系推算，material_ui.rs 负责资料选择和试排编辑，material_tests.rs 覆盖合成文件及冲突场景。src/ai.rs 和 src/离线扩展入口.py 负责本机工序分解、试排与审阅。src/picker.rs、preferences.rs 和 update.rs 负责工序选择、软件设置和签名更新。
 
 - src/main.rs、build.rs 负责程序入口、中文资源、图标和命令行。默认使用 egui、eframe 和 OpenGL。OpenGL 初始化返回错误且工程尚未开始加载时，再尝试 wgpu DirectX 12。可用 WGPU_BACKEND 指定 gl、dx12 或 vulkan。
 - src/editor.rs、workspace.rs、forms.rs 和 c_ui.rs 处理窗口、编辑、快捷键和异步任务。只在输入、定时保存、交互反馈或异步消息到达时请求重绘。
@@ -57,7 +61,7 @@ cargo test --release --locked --bin smart-schedule update::tests::public_release
 
 ## 验证与封装
 
-6.3.0 的进度斜率图在 `desktopView.slopeCount` 保存 `"auto"`、`"all"` 或手动输入的正整数。旧工程的单组选择不再生效。界面和图纸共用同一份筛选结果，用户勾选项由 desktopView.slopePicked 按工作 ID 保存。纸面默认每幅 20 条，支持在设置中调整。工作日、排程关系、管理曲线和 Excel 全计划累计值不受工序数量影响。
+进度斜率图在 `desktopView.slopeCount` 保存 `"auto"`、`"all"` 或手动输入的正整数。旧工程的单组选择不再生效。界面和图纸共用同一份筛选结果，用户勾选项由 desktopView.slopePicked 按工作 ID 保存。纸面默认每幅 20 条，支持在设置中调整。工作日、排程关系、管理曲线和 Excel 全计划累计值不受工序数量影响。
 
 自动数量计算在 `src/charts.rs`，主要工序筛选在 `src/curves.rs`。常规测试包括分区和班组超过 8 组、关键工作和同名工作、数字键入与保存、重排和撤销、分幅图例完整性。窗口验收的 `window.json` 在斜率图条目中记录有效工作数、模式和曲线条数。
 
@@ -74,6 +78,7 @@ cargo test --release --locked --features compare --test benchmark -- --nocapture
 # 需要 SMART_TEST_ROOT 指向配有离线扩展的程序目录，SMART_TEST_SCAN 指向合成扫描件
 cargo test --release --locked --bin smart-schedule plugins::local_tests -- --ignored --nocapture
 cargo test --release --locked --bin smart-schedule ai::tests::offline_ai_plan -- --ignored --nocapture
+cargo test --release --locked --bin smart-schedule material_tests -- --include-ignored --test-threads=1 --nocapture
 ```
 
 桌面验收使用 Python 3.11+、psutil、PyMuPDF、Pillow 和 openpyxl。测试读取指定原件，另存独立工程、截图和结果。源码包不含实际工程、旧版源码、扩展二进制、模型和构建缓存。基准的 compare 功能仅在原工作区启用。常规编译不依赖上述工程样本。
