@@ -1,7 +1,7 @@
 """对发行程序做窗口与离线导出回归。需要 Python 3.11+、psutil、PyMuPDF、Pillow、openpyxl。
 示例见 README。原始工程只读，输出目录必须为新目录。
 """
-import sys, os, json, subprocess, statistics, hashlib, time
+import sys, os, json, subprocess, statistics, hashlib, time, math
 from pathlib import Path
 import psutil,fitz,openpyxl
 from PIL import Image
@@ -37,6 +37,81 @@ def launch(exe,folder,args,observe=False):
     d=read_json(folder/'window.json')
     if observe:d.update(peak_rss_mib=round(peak/1048576,1),children=list(children),ports=list(ports),samples=samples,error=err)
     return d
+def check_extra(folder,pages,tasks):
+    """按实际输入工程独立核对分区网络。工效回算只使用验收内置的道路清单。"""
+    assert [p['stage'] for p in pages]==list(range(40))
+    assert all(p['view']=='网络计划图' for p in pages[30:34])
+    overview,detail,ranked,full=[p['network'] for p in pages[30:34]]
+    groups=[(r.get('group') or '').strip() for r in tasks]
+    named=any(groups)
+    assert overview['mode']==('overview' if named else 'details')
+    assert overview['overview_rows']==overview['zones']==(len(set(groups)) if named else 0)
+    assert detail['mode']==ranked['mode']=='single' and full['mode']=='details'
+    assert detail['ranked'] is False and ranked==dict(detail,ranked=True)
+    assert full['matches']==overview['matches']==len(tasks)
+    assert not full['ranked'] and 'cross' not in full
+    selected=groups[detail['first_row']]
+    assert (selected or not named) and detail['matches']==groups.count(selected)
+    assert detail['events']>0 and detail['days'][0]<=detail['days'][1]
+    assert detail['levels'][0]<=detail['levels'][1]
+    ids={str(r['id']):groups[i] for i,r in enumerate(tasks)}
+    links=[(ids[str(e['id'])],groups[i]) for i,r in enumerate(tasks) for e in r.get('predecessors',[])]
+    cross=sum((a==selected)!=(b==selected) for a,b in links)
+    assert detail['cross']==cross and (cross or all(a==b for a,b in links))
+    assert all(0<p['rows']<=detail['matches'] for p in pages[31:33])
+    if all('es' in r and 'ef' in r for r in tasks):
+        zone=[r for r,g in zip(tasks,groups) if g==selected]
+        assert detail['days']==[min(r['es'] for r in zone),max(r['ef'] for r in zone)]
+    assert all((p['duration'],p['finish'],p['task_count'])==
+               (pages[0]['duration'],pages[0]['finish'],len(tasks)) for p in pages[30:])
+    assert [p['estimate'] for p in pages[34:37]]==[
+        dict(preview=True,resources=opened,results=results)
+        for opened,results in [(False,False),(True,False),(True,True)]]
+    screens=[folder/f'{i:02d}.png' for i in range(30,40)]
+    for image in screens:
+        with Image.open(image) as shot:
+            assert shot.width>0 and shot.height>0
+            shot.verify()
+    assert len({digest(f) for f in screens[4:]})==6
+    if named:
+        assert len({digest(f) for f in screens[:4]})==4
+    project=read_json(folder/'无施组工效估算.json')
+    rules=project['resourceRules']
+    measured=[r for r in project['tasks'] if r.get('quantity')]
+    assert len(measured)==len(rules)==7 and len(project['planningControls'])==2
+    assert project['deadline']=='2027-04-30'
+    assert sum(len(r['source']['boqRows']) for r in measured)==8
+    for r in measured:
+        src=r['source']
+        assert src['estimated'] and src['resourceCalc'] and '估算' in r['durationBasis']
+        assert len(src['resourceRules'])==1
+        rule=rules[src['resourceRules'][0]]
+        assert rule['estimated'] and rule['task']==r['id'] and rule['basis']=='班组日'
+        assert rule['unit']==r['unit'] and rule['rate']>0 and '待核' in rule['note']
+        uses={item['kind']:item['demand'] for item in r['resources']}
+        assert set(uses)=={'班组','人员','机械'} and r['owner']
+        assert all(0<item['demand']<=item['limit'] for item in r['resources'])
+        capacity=uses['班组']*rule['rate']
+        assert math.isclose(r['dailyCapacity'],capacity) and math.isclose(src['resourceCapacity'],capacity)
+        assert r['duration']==math.ceil(r['quantity']/capacity)
+    imported,leveled,blocked=[page['limits'] for page in pages[37:40]]
+    assert imported==dict(expanded=True,caps=4,balance=True)
+    assert leveled['open'] and leveled['confirm'] and not leveled['issues']
+    assert blocked['open'] and not blocked['confirm'] and any('人员' in t and '4' in t for t in blocked['issues'])
+    assert [n for n,date in leveled['peaks']]==[1,6,1]
+    assert all(date for n,date in leveled['peaks'])
+    assert blocked['peaks'][1][0]>4
+    for file,persons in [('限额均衡试排.json',12),('投入超限试排.json',4)]:
+        plan=read_json(folder/file)
+        assert plan['resourceBalance']
+        assert {(r['kind'],r['name']):r['limit'] for r in plan['resourceCaps']}=={
+            ('班组',''):2,('人员',''):persons,('机械',''):1,('机械','摊铺机'):1}
+        assert sorted(t['duration'] for t in plan['tasks'])==[4,5]
+        assert all(t['dailyCapacity']==160 for t in plan['tasks'])
+        assert all(sum(r['demand'] for r in t['resources'] if r['kind']=='人员')==6 for t in plan['tasks'])
+    return dict(zones=overview['zones'],tasks=detail['matches'],interfaces=cross,
+                estimated=len(measured),peaks=leveled['peaks'],blocked=blocked['issues'])
+
 def window(exe,out,project):
     synthetic=out/'万项压力.json'
     work=dict(version=2,name='性能测试 · 万项串行计划',start='2026-12-23',calendar={'weekends':True,'holidays':[]},tasks=[dict(name=f"节段施工 {i+1}",id=str(i+1),group=f"{i//2000+1} 工区",duration=1,predecessors=[dict(id=str(i))] if i else []) for i in range(10000)])
@@ -48,7 +123,22 @@ def window(exe,out,project):
     for label,args in [('验收工程',['--inspect',project]),('窄屏',['--inspect','--narrow',project]),('万项',['--stress',synthetic])]:
         d=launch(exe,out/label,args,label=='验收工程')
         pages=d['screens']
-        assert len(pages)==19 and len({r['view'] for r in pages[:5]})==5
+        work=read_json(out/label/'工效错峰.json')
+        r=work['tasks']
+        assert len(r)==2 and {x['duration'] for x in r}=={4,5} and all(x['dailyCapacity']==160 for x in r)
+        assert r[1]['source']['resourceAfter']==[r[0]['id']] and len(r[0]['resources'])==3
+        extra=check_extra(out/label,pages,read_json(args[-1])['tasks'])
+        assert len({r['view'] for r in pages[:5]})==5
+        assert [r['view'] for r in pages[19:23]]==['网络计划图','施工横道图','进度斜率图','网络计划图']
+        boq=read_json(out/label/'归并初排.json')
+        assert len(boq['planningControls'])==2,boq.get('planningMilestones')
+        assert len(boq['tasks'])==8 and boq['tasks'][0]['quantity']==2100
+        assert boq['planningControls'][0]['before']==['A001'] and boq['planningControls'][0]['after']==['A002','A003','A004']
+        assert boq['planningControls'][1]['before']==['A005','A006','A007']
+        assert all(t['constraintStart']=='2027-02-15' for t in boq['tasks'][1:4])
+        assert sum(len(t['source']['boqRows']) for t in boq['tasks'] if not t['id'].startswith("J"))==8
+        assert boq['deadline']=='2027-04-30' and all(t['duration']>1 for t in boq['tasks'] if not t['id'].startswith("J"))
+        assert all(r['duration']==pages[0]['duration'] for r in pages[19:])
         count=10000 if label=='万项' else 232
         assert pages[2]['slope']==dict(group='task',mode='auto',available=count,lines=100 if label=='万项' else 16)
         # 验收工程第一项 P01 有 12 天总时差。万项压力工程为串行，首项无时差。
@@ -59,6 +149,7 @@ def window(exe,out,project):
             stats={'adapter':d['render'],'exe':digest(exe),'first_app_ms':first,'capture_ms':screen,
                    'first_median_ms':statistics.median(first),'screen_median_ms':statistics.median(screen),
                    'process':{k:d[k] for k in ['peak_rss_mib','children','ports','samples','error']}}
+            stats['network_and_estimate']=extra
             assert not d['ports'] and not d['children'],stats
         elif label=='万项':
             assert d['benchmarks']['edits']['n']==80 and d['benchmarks']['interval_ms']['n']==180
