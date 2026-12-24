@@ -31,7 +31,7 @@ impl App {
                             .color(WHITE),
                     );
                     ui.add_space(8.);
-                    line(ui, "6.4", 13., rgb(0x8ed0d2));
+                    line(ui, env!("CARGO_PKG_VERSION"), 13., rgb(0x8ed0d2));
                     ui.add_space(13.);
                     let sep = ui.cursor().min.x;
                     ui.painter()
@@ -49,7 +49,7 @@ impl App {
                     if dark(ui, "清单编排", NAVY) {
                         self.perform(Action::Bill)
                     }
-                    if dark(ui, "AI 生成计划", rgb(0x165a71)) {
+                    if dark(ui, "AI 一键排布", rgb(0x087c81)) {
                         self.err.clear();
                         self.modal = Popup::Ai;
                     }
@@ -112,7 +112,7 @@ impl App {
                         let z=self.plan.calc.times[i];
                         let detail=format!("{}    ·    总时差 {} d    ·    自由时差 {} d    ·    ES {}    EF {}",s(&self.plan.row(i)["id"]),z.ls-z.es,z.free,z.es,z.ef);
                         line(ui,&detail,12.5,TEAL)
-                    }else{line(ui,"双击工作编辑     /     Insert 新增     /     Ctrl + S 保存     /     F1 帮助",12.5,MUTED)}
+                    }else{line(ui,"Ctrl + I 一键排布     /     K 工作清单     /     Ctrl + S 保存     /     F1 帮助",12.5,MUTED)}
                 });
             });
         });
@@ -136,7 +136,10 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 0.;
                         self.tabs(ui);
                         self.toolbar(ui);
-                        if self.style.view.chart() {
+                        self.link_bar(ui);
+                        if self.canvas.list {
+                            self.with_list(ui)
+                        } else if self.style.view.chart() {
                             self.curve_area(ui)
                         } else {
                             self.table(ui)
@@ -151,7 +154,14 @@ impl App {
         let w = r.width();
         let col = if w > 1190. { 126. } else { 102. };
         let begin = w - 4. * col;
-        let name = fit(p.title(), begin - 135., 20.);
+        let has_resources = p.data.head["resourceRules"]
+            .as_array()
+            .is_some_and(|rs| !rs.is_empty());
+        let name = fit(
+            p.title(),
+            begin - if has_resources { 228. } else { 135. },
+            20.,
+        );
         ink.label(3., 19., 20., -1, NAVY, &name);
         let tw = ui.fonts(|f| {
             f.layout_no_wrap(name.to_string(), FontId::proportional(20.), NAVY)
@@ -169,6 +179,8 @@ impl App {
             self.setup = Setup::new(p, false);
             self.modal = Popup::Settings
         }
+        let relevel=has_resources && ui.place(edit.translate(vec2(92.,0.)),Button::new(RichText::new("资源调平").color(TEAL).size(13.)).fill(WHITE))
+          .on_hover_text("按已保存的班组、人员和机械重新错峰，保留手动关系与工期。调整可撤销，超出节点则保留原计划。").clicked();
         let cal = if p.data.head["calendar"]["weekends"] == true {
             "周一至周五"
         } else {
@@ -192,6 +204,23 @@ impl App {
             } else {
                 format!("   ·   提前 {} 天", -late)
             }
+        }
+        if !p.control_warnings.is_empty() {
+            warn = true;
+            info = format!("计划待核 {} 条   ·   {info}", p.control_warnings.len());
+            ui.interact(
+                Rect::from_min_size(r.min + vec2(4., 36.), vec2(begin - 15., 24.)),
+                ui.id().with("node-alert"),
+                Sense::hover(),
+            )
+            .on_hover_text(
+                p.control_warnings
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
         }
         ink.label(
             4.,
@@ -221,10 +250,21 @@ impl App {
             Sense::hover(),
         )
         .on_hover_text("完成率按工期加权，零工期节点不计权重");
+        if relevel {
+            match crate::leveling::rebalance(&self.plan)
+                .and_then(|st| self.apply(st, self.selected))
+            {
+                Ok(()) => {
+                    self.err.clear();
+                    self.message = s(&self.plan.data.head["planningOptimization"]).to_owned();
+                }
+                Err(e) => self.message = format!("保留原计划。{}", e.1),
+            }
+        }
     }
     fn tabs(&mut self, ui: &mut Ui) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
-        let width = if r.width() > 1200. { 147. } else { 128. };
+        let width = ((r.width() - 335.) / 5.).clamp(110., 147.);
         ui.painter()
             .hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, LINE));
         for (j, v) in VIEWS.into_iter().enumerate() {
@@ -260,6 +300,10 @@ impl App {
                 self.set_view(v)
             }
         }
+        self.canvas_tools(
+            ui,
+            Rect::from_min_max(r.min + vec2(8. + width * 5., 0.), r.max - vec2(137., 0.)),
+        );
         for (j, (name, enabled)) in [
             ("重做", !self.redo.is_empty()),
             ("撤销", !self.undo.is_empty()),
@@ -321,6 +365,9 @@ impl App {
                                 .clicked()
                             {
                                 self.picker.open = !self.picker.open;
+                                if self.picker.open {
+                                    self.canvas.list = false;
+                                }
                                 self.picker.invalidate();
                             }
                         } else if !changed
@@ -328,21 +375,6 @@ impl App {
                             && !data.paths.is_empty()
                         {
                             line(ui, &format!("全部 {} 组", data.paths.len()), 13., MUTED);
-                        }
-                        if wide && ui.available_width() > 320. {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_space(16.);
-                                line(
-                                    ui,
-                                    if self.picker.open {
-                                        "勾选后实时更新，点击自动生成可重新选取"
-                                    } else {
-                                        "悬停清单突出曲线，移入图中可查完成率"
-                                    },
-                                    12.5,
-                                    MUTED,
-                                );
-                            });
                         }
                     } else {
                         changed |= ui.checkbox(&mut self.style.baseline, "基准").changed();
@@ -352,14 +384,51 @@ impl App {
                         }
                     }
                     if changed {
-                        self.curves = None
+                        self.curves = None;
+                        self.canvas.focus_slope = true;
+                    }
+                    let picking = self.style.view == View::Slope
+                        && self.style.group == "task"
+                        && self.picker.open;
+                    if ui.available_width() > 151. && !picking {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().button_padding.x = 6.;
+                            ui.spacing_mut().item_spacing.x = 4.;
+                            ui.add_space(8.);
+                            if ui.button("＋").clicked() {
+                                self.canvas.zoom_curve(1.5, 0.5)
+                            }
+                            if ui
+                                .button(format!("{:.0}%", self.canvas.curve_zoom * 100.))
+                                .on_hover_text("适应窗口  Ctrl + 0")
+                                .clicked()
+                            {
+                                self.fit_canvas()
+                            }
+                            if ui.button("−").clicked() {
+                                self.canvas.zoom_curve(1. / 1.5, 0.5)
+                            }
+                            if ui.available_width() > 276. {
+                                line(
+                                    ui,
+                                    if self.style.view == View::Slope && self.style.group == "task"
+                                    {
+                                        "双击工序编辑，Ctrl + 滚轮缩放，拖动平移"
+                                    } else {
+                                        "Ctrl + 滚轮缩放，拖动平移"
+                                    },
+                                    12.5,
+                                    MUTED,
+                                );
+                            }
+                        });
                     }
                     return;
                 }
                 if primary(ui, "＋ 新增工作") {
                     self.edit(true)
                 }
-                let has = self.selected.is_some();
+                let has = self.selected.is_some() && !self.zone_summary();
                 if ui.add_enabled(has, Button::new("编辑")).clicked() {
                     self.edit(false)
                 }
@@ -386,35 +455,36 @@ impl App {
                     self.search_focus = false
                 }
                 let mut changed = search.changed();
-                if !self.groups.is_empty() {
-                    ComboBox::from_id_salt("filtergroup")
-                        .selected_text(if self.group.is_empty() {
-                            "全部分区".into()
-                        } else {
-                            fit(&self.group, 83., 13.)
-                        })
-                        .width(108.)
-                        .show_ui(ui, |ui| {
-                            changed |= ui
-                                .selectable_value(&mut self.group, String::new(), "全部分区")
-                                .changed();
-                            for g in &self.groups {
-                                changed |=
-                                    ui.selectable_value(&mut self.group, g.clone(), g).changed()
-                            }
-                        });
-                }
-                changed |= ui.checkbox(&mut self.critical, "仅关键").changed();
+                changed |= self.zone_menu(ui);
+                let summary = self.zone_summary();
+                changed |= ui
+                    .checkbox(
+                        &mut self.critical,
+                        if summary { "含关键" } else { "仅关键" },
+                    )
+                    .changed();
                 if self.style.view == View::Bars {
-                    ui.checkbox(&mut self.style.links, "连线");
+                    if !summary {
+                        ui.checkbox(&mut self.style.links, "关系线");
+                    }
                     ui.checkbox(&mut self.style.baseline, "基准");
                 }
                 if self.style.view == View::Net {
-                    if ui.selectable_label(!self.style.ranked, "时标").clicked() {
-                        self.style.ranked = false
+                    if ui
+                        .selectable_label(!self.style.ranked, "时标")
+                        .on_hover_text(if summary {
+                            "显示各区最早开工至最晚完成的工作日跨度，点击查看区内网络"
+                        } else {
+                            "拖动箭线右端调整工作日，双击编辑"
+                        })
+                        .clicked()
+                    {
+                        self.style.ranked = false;
+                        self.style.shift = 0.;
                     }
                     if ui.selectable_label(self.style.ranked, "普通").clicked() {
-                        self.style.ranked = true
+                        self.style.ranked = true;
+                        self.style.shift = 0.;
                     }
                 }
                 if changed {
@@ -423,6 +493,16 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(8.);
+                    ui.spacing_mut().button_padding.x = 6.;
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    if ui.available_width() > 225.
+                        && ui
+                            .button("适应窗口")
+                            .on_hover_text("Ctrl + 0  还原图宽和默认行高")
+                            .clicked()
+                    {
+                        self.fit_canvas()
+                    }
                     if ui.button("＋").clicked() {
                         self.style.zoom = (self.style.zoom * 1.4).min(2048.)
                     }
@@ -433,22 +513,21 @@ impl App {
                     if ui.button("−").clicked() {
                         self.style.zoom = (self.style.zoom / 1.4).max(1.)
                     }
-                    if ui.available_width() > 91.
-                        && ui
-                            .button(if self.style.height > 39. {
-                                "紧凑"
-                            } else {
-                                "舒展"
-                            })
-                            .clicked()
-                    {
-                        self.style.height = if self.style.height > 39. { 33. } else { 42. }
+                    if ui.available_width() > 99. {
+                        ui.add(
+                            DragValue::new(&mut self.style.height)
+                                .prefix("行高 ")
+                                .range(32.0..=80.0)
+                                .speed(0.5)
+                                .fixed_decimals(0),
+                        )
+                        .on_hover_text("拖动或输入行高，也可在画布上用 Alt + 滚轮");
                     }
                 });
             },
         );
     }
-    fn curve_area(&mut self, ui: &mut Ui) {
+    pub(crate) fn curve_area(&mut self, ui: &mut Ui) {
         if self.curves.is_none() && self.plan.len() > 500 {
             if !self
                 .curve_job
@@ -485,7 +564,7 @@ impl App {
             .curves
             .get_or_insert_with(|| Curves::new(&self.plan, &self.style));
         let size = ui.available_size();
-        let (r, res) = ui.allocate_exact_size(size, Sense::hover());
+        let (r, _) = ui.allocate_exact_size(size, Sense::hover());
         if data.slope && self.style.group == "task" && self.picker.open {
             if let Some(chosen) =
                 self.picker
@@ -500,25 +579,54 @@ impl App {
             return;
         }
         if data.slope && !data.paths.is_empty() {
-            slope_view(ui, r, data, &self.style.group, self.plan.active_tasks);
+            if let Some((i, edit)) = slope_view(
+                ui,
+                r,
+                data,
+                &self.style.group,
+                &self.plan,
+                self.selected,
+                &mut self.canvas,
+            ) {
+                let linking = self.canvas.source.is_some();
+                self.pick_work(i, false);
+                self.canvas.focus_slope = true;
+                if edit && !linking {
+                    self.edit(false);
+                }
+            }
             return;
         }
+        let (res, [start, span]) = self.canvas.curve_input(ui, r);
         let mut ink = Ink::Screen(ui.painter_at(r), r.min);
-        data.draw(&mut ink, r.width(), r.height(), None, None);
-        if let Some(m) = res.hover_pos() {
+        data.draw_window(&mut ink, [r.width(), r.height()], None, None, [start, span]);
+        if let Some(m) = res.hover_pos()
+            && (r.left() + 70. ..=r.right() - 50.).contains(&m.x)
+            && !data.paths.is_empty()
+        {
             let ratio = ((m.x - r.left() - 70.) / (r.width() - 120.)).clamp(0., 1.);
-            let d = ratio * self.plan.calc.duration as f32;
-            let mut hover = format!("工作日 {:.1}", d);
+            let d = (start + ratio * span) * value(&data.model["horizon"]) as f32;
+            let mut hover = day_caption(&self.plan, d);
             for line in data.model["series"].as_array().into_iter().flatten() {
                 hover += &format!("\n{}    {:.1}%", s(&line["name"]), progress_at(line, d));
             }
+            if let Some(base) = &data.base {
+                hover += &format!("\n基准进度    {:.1}%", progress_at(&base["series"][0], d));
+            }
+            ink.dash(
+                m.x - r.left(),
+                58.,
+                m.x - r.left(),
+                r.height() - 74.,
+                1.,
+                MUTED,
+            );
             res.on_hover_text(hover);
         }
     }
-    fn table(&mut self, ui: &mut Ui) {
+    pub(crate) fn table(&mut self, ui: &mut Ui) {
         let p = self.plan.clone();
         let view = self.style.view;
-        let rh = self.style.height;
         let net = if view == View::Net {
             if p.network.get().is_none() && p.len() > 500 {
                 if !self.graph_wait {
@@ -546,16 +654,70 @@ impl App {
             None
         };
         let w = ui.available_width() - 12.;
-        let left = if w >= 1050. {
+        let summary = self.zone_summary();
+        if summary {
+            self.zones.refresh(&p, &self.rows, net);
+        }
+        let left = if summary {
+            if w >= 960. {
+                (w * 0.43).clamp(495., 660.)
+            } else {
+                328.
+            }
+        } else if self.canvas.list {
+            82.
+        } else if w >= 1050. {
             w.mul_add(0.384, 0.).clamp(466., 620.)
         } else {
             360.
         };
+        let space = (w - left - 48.).max(1.);
+        let canvas = ui.available_rect_before_wrap();
+        if self.modal == Popup::None
+            && ui.rect_contains_pointer(canvas)
+            && let Some(pos) = ui.ctx().pointer_hover_pos()
+        {
+            let (zoom, rows) = ui.input_mut(|i| {
+                let rows = if i.modifiers.alt {
+                    i.smooth_scroll_delta.y = 0.;
+                    i.raw_scroll_delta.y.signum() * if i.raw_scroll_delta.y == 0. { 0. } else { 4. }
+                } else {
+                    0.
+                };
+                (i.zoom_delta(), rows)
+            });
+            if zoom != 1. {
+                let anchor = (pos.x - canvas.left() - left - 24.).clamp(0., space);
+                let old = self.style.zoom;
+                self.style.zoom = (old * zoom).clamp(1., 2048.);
+                self.style.shift =
+                    ((self.style.shift + anchor) * self.style.zoom / old - anchor).max(0.);
+            }
+            if rows != 0. {
+                self.style.height = (self.style.height + rows).clamp(32., 80.);
+            }
+        }
+        let rh = self.style.height;
+        let mut style = self.style.clone();
+        let zone_graph = if let Some(g) = net
+            && matches!(self.group, ZoneFilter::One(_))
+            && !self.rows.is_empty()
+        {
+            let d = self.zone_detail.get_or_insert_with(|| {
+                std::sync::Arc::new(ZoneDetail::new(&p, g, &self.rows, &self.order))
+            });
+            style.net_window = Some(d.window(style.ranked));
+            Some(d.clone())
+        } else {
+            None
+        };
+        let detail = zone_graph.as_deref();
+        let net = detail.map(|d| &d.graph).or(net);
         let mut layout = charts::Frame {
             p: &p,
             rows: &self.rows,
             order: &self.order,
-            style: &self.style,
+            style: &style,
             width: w,
             left,
             net,
@@ -564,11 +726,43 @@ impl App {
             print: false,
         };
         let shift = (layout.units() * layout.scale() - layout.space()).max(0.);
+        let mut offset = style.shift.min(shift);
+        if self.scroll.is_some()
+            && let Some(i) = self.selected
+            && self.order[i] != usize::MAX
+        {
+            let (a, b) = if view == View::Table {
+                let date = p.calc.days[p.calc.times[i].es as usize];
+                let k = p.months.partition_point(|m| m.end < date) as f32;
+                (layout.x(k), layout.x(k + 1.))
+            } else {
+                layout.pair(i)
+            };
+            let start = a - layout.x(0.);
+            let length = b - a;
+            if start < offset || start + length > offset + layout.space() {
+                offset = (start - (layout.space() - length).max(0.) * 0.5).clamp(0., shift);
+            }
+        }
+        let adjusted;
+        if style.shift != offset {
+            self.style.shift = offset;
+            adjusted = charts::Style {
+                shift: offset,
+                ..style.clone()
+            };
+            layout.style = &adjusted;
+        }
         let (head, _) = ui.allocate_exact_size(vec2(w, HEADER), Sense::hover());
-        layout.header(&mut Ink::Screen(ui.painter_at(head), head.min));
+        let mut header = Ink::Screen(ui.painter_at(head), head.min);
+        if summary {
+            self.zones.header(&layout, &mut header);
+        } else {
+            layout.header(&mut header);
+        }
         let h = (ui.available_height() - 34.).max(40.);
         let mut scroll = ScrollArea::vertical()
-            .id_salt("rows")
+            .id_salt(if summary { "zone-rows" } else { "rows" })
             .max_height(h)
             .auto_shrink([false, false])
             .animated(false);
@@ -583,9 +777,22 @@ impl App {
         let mut visible = 0;
         let mut dragging = None;
         let mut release = None;
-        scroll.show_rows(ui, rh, self.rows.len(), |ui, range| {
+        let mut link = None;
+        let draggable = (view == View::Bars || (view == View::Net && !self.style.ranked))
+            && self.canvas.source.is_none();
+        let count = if summary {
+            self.zones.len()
+        } else {
+            self.rows.len()
+        };
+        let mut drill_down = None;
+        scroll.show_rows(ui, rh, count, |ui, range| {
             let (r, _) = ui.allocate_exact_size(vec2(w, range.len() as f32 * rh), Sense::hover());
             visible = range.len();
+            if summary {
+                drill_down = self.zones.body(&layout, ui, r, range);
+                return;
+            }
             for (k, j) in range.clone().enumerate() {
                 let i = self.rows[j];
                 let rect = Rect::from_min_size(r.min + vec2(0., k as f32 * rh), vec2(w, rh));
@@ -593,14 +800,14 @@ impl App {
                     .interact(
                         rect,
                         ui.id().with(("work", i)),
-                        if view == View::Bars {
+                        if draggable {
                             Sense::click_and_drag()
                         } else {
                             Sense::click()
                         },
                     )
                     .on_hover_cursor(CursorIcon::PointingHand);
-                if view == View::Bars {
+                if draggable {
                     let (a, b) = layout.pair(i);
                     let loc = if response.drag_stopped() || response.dragged() {
                         self.drag_origin
@@ -614,7 +821,7 @@ impl App {
                             && q.x <= b + 4.
                             && (q.y - k as f32 * rh - rh / 2.).abs() <= 10.
                         {
-                            let resize = b > a && q.x > b - ((b - a) * 0.35).clamp(2., 9.);
+                            let resize = b > a && q.x > b - ((b - a) * 0.35).clamp(2., 10.);
                             if response.hovered() {
                                 ui.ctx().set_cursor_icon(if resize {
                                     CursorIcon::ResizeHorizontal
@@ -640,14 +847,24 @@ impl App {
                         }
                     }
                 }
-                if response.clicked() || response.secondary_clicked() {
+                if response.clicked()
+                    || (response.secondary_clicked() && self.canvas.source.is_none())
+                {
                     select = Some(i)
                 }
-                if response.double_clicked() {
+                // 从分区总览连续点击时，第二下不能编辑刚出现的明细。
+                if response.double_clicked() && self.selected == Some(i) {
                     select = Some(i);
                     edit = true
                 }
                 response.context_menu(|u| {
+                    if self.canvas.source.is_some() {
+                        if u.button("取消连线").clicked() {
+                            self.canvas.source = None;
+                            u.close()
+                        }
+                        return;
+                    }
                     if u.button("编辑工作     F2").clicked() {
                         select = Some(i);
                         edit = true;
@@ -656,6 +873,10 @@ impl App {
                     if u.button("在下方插入").clicked() {
                         select = Some(i);
                         add = true;
+                        u.close()
+                    }
+                    if u.button("以此为紧前，连接另一工作").clicked() {
+                        link = Some(i);
                         u.close()
                     }
                     for (d, label) in [(-1, "向上移动"), (1, "向下移动")] {
@@ -711,6 +932,9 @@ impl App {
                             let (a, b) = g.ends[i];
                             line(u, &format!("事件 {a} → {b}"), 13., MUTED)
                         }
+                        if let Some(d) = detail {
+                            d.hover(u, &p, i)
+                        }
                         let pred = relation_string(t);
                         if !pred.is_empty() {
                             line(u, &format!("紧前工作  {pred}"), 13., MUTED)
@@ -721,7 +945,13 @@ impl App {
                     });
                 }
             }
-            layout.body(&mut Ink::Screen(ui.painter_at(r), r.min), range, 0.);
+            let mut painter = Ink::Screen(ui.painter_at(r), r.min);
+            layout.body(&mut painter, range.clone(), 0.);
+            if let Some(d) = detail {
+                for (k, j) in range.enumerate() {
+                    d.mark(&mut painter, self.rows[j], (k as f32 + 0.5) * rh)
+                }
+            }
             if let Some((y, a, b, d, resize)) = dragging {
                 let painter = ui.painter_at(r);
                 let x = r.left()
@@ -734,11 +964,16 @@ impl App {
                 let ghost = Rect::from_min_max(pos2(x, y - 7.), pos2(x2, y + 7.));
                 painter.rect_stroke(ghost, 3., Stroke::new(2.0_f32, NAVY), StrokeKind::Outside);
                 let label = format!(
-                    "{} {d:+} 日历天",
+                    "{} {d:+} {}",
                     if resize {
                         "调整完成"
                     } else {
                         "最早开工"
+                    },
+                    if net.is_some() {
+                        "工作日"
+                    } else {
+                        "日历天"
                     }
                 );
                 let tag = Rect::from_center_size(
@@ -756,7 +991,7 @@ impl App {
             }
         });
         self.visible_count = visible;
-        if self.rows.is_empty() {
+        if count == 0 {
             let t = if p.len() == 0 {
                 "添加第一道工作，或使用清单编排生成计划"
             } else {
@@ -771,11 +1006,12 @@ impl App {
             );
         }
         if let Some((i, delta, resize)) = release {
-            if let Err(e) = p
-                .data
-                .shifted(&p, i, delta, resize)
-                .and_then(|next| self.apply(next, Some(i)))
-            {
+            let moved = if net.is_some() {
+                p.data.shift_workdays(&p, i, delta, resize)
+            } else {
+                p.data.shifted(&p, i, delta, resize)
+            };
+            if let Err(e) = moved.and_then(|next| self.apply(next, Some(i))) {
                 self.err = e.1
             } else {
                 self.message = if resize {
@@ -786,8 +1022,13 @@ impl App {
                 .into()
             }
         }
-        if let Some(i) = select {
-            self.selected = Some(i);
+        if let Some(i) = link {
+            self.start_link(i);
+        } else if let Some(i) = select {
+            if self.canvas.source.is_some() {
+                edit = false;
+            }
+            self.pick_work(i, false);
             if movement != 0 {
                 let j = i.saturating_add_signed(movement);
                 if let Err(e) = self
@@ -807,7 +1048,11 @@ impl App {
         } else if del {
             self.modal = Popup::Delete
         }
-        let delta = ui.input(|x| x.smooth_scroll_delta.x);
+        let delta = if ui.rect_contains_pointer(canvas) {
+            ui.input(|x| x.smooth_scroll_delta.x)
+        } else {
+            0.
+        };
         let position = self.style.shift;
         self.style.shift = (self.style.shift - delta).clamp(0., shift);
         if self.style.shift != position {
@@ -815,15 +1060,28 @@ impl App {
         }
         ui.allocate_ui_with_layout(vec2(w, 32.), Layout::left_to_right(Align::Center), |ui| {
             ui.add_space(9.);
-            line(
-                ui,
-                &format!("显示 {} / {} 项", self.rows.len(), p.len()),
-                12.5,
-                MUTED,
-            );
-            line(ui, "● 关键工作", 12.5, RED);
-            line(ui, "● 一般工作", 12.5, TEAL);
-            if let Some(g) = net {
+            if summary {
+                self.zones
+                    .legend(ui, self.groups.len(), self.style.baseline, net.is_some());
+            } else {
+                line(
+                    ui,
+                    &format!("显示 {} / {} 项", self.rows.len(), p.len()),
+                    12.5,
+                    MUTED,
+                );
+                line(ui, "● 关键工作", 12.5, RED);
+                line(ui, "● 一般工作", 12.5, TEAL);
+            }
+            if let Some(d) = detail {
+                line(ui, &format!("区内 {} 个事件", d.event_count), 12.5, MUTED);
+                line(
+                    ui,
+                    &format!("● 跨区接口 {} 条，悬停查看", d.cross_count),
+                    12.5,
+                    BLUE,
+                )
+            } else if let Some(g) = net.filter(|_| !summary && !self.rows.is_empty()) {
                 line(
                     ui,
                     &format!(
@@ -839,7 +1097,7 @@ impl App {
                     12.5,
                     MUTED,
                 )
-            } else {
+            } else if !summary && net.is_none() {
                 line(ui, "◆ 里程碑", 12.5, MUTED)
             }
             if shift > 0.1 {
@@ -847,10 +1105,13 @@ impl App {
                 line(ui, "平移", 12., MUTED);
                 ui.spacing_mut().slider_width = (ui.available_width() - 35.).max(45.);
                 ui.add(Slider::new(&mut self.style.shift, 0.0..=shift).show_value(false));
-            } else if view == View::Bars && self.style.baseline {
+            } else if !summary && view == View::Bars && self.style.baseline {
                 line(ui, "━ 基准计划", 12.5, MUTED)
             }
         });
+        if let Some(name) = drill_down {
+            self.open_zone(name);
+        }
     }
 }
 
@@ -942,7 +1203,26 @@ fn progress_at(line: &crate::V, d: f32) -> f64 {
     a["percent"].as_f64().unwrap_or(0.) * (1. - f) + b["percent"].as_f64().unwrap_or(0.) * f
 }
 
-fn slope_view(ui: &mut Ui, rect: Rect, data: &Curves, group: &str, total: usize) {
+fn day_caption(plan: &Plan, d: f32) -> String {
+    let work = d.ceil().max(1.) as usize;
+    plan.calc
+        .days
+        .get(work - 1)
+        .filter(|_| work <= plan.calc.duration as usize)
+        .map_or_else(
+            || format!("工作日边界 {d:.1}"),
+            |day| format!("{day}   ·   工作日边界 {d:.1}"),
+        )
+}
+fn slope_view(
+    ui: &mut Ui,
+    rect: Rect,
+    data: &Curves,
+    group: &str,
+    plan: &Plan,
+    selected: Option<usize>,
+    canvas: &mut crate::canvas::Canvas,
+) -> Option<(usize, bool)> {
     let series = data.model["series"].as_array().unwrap();
     let width = (rect.width() * 0.28).clamp(263., 375.);
     let mut plot = rect;
@@ -950,16 +1230,49 @@ fn slope_view(ui: &mut Ui, rect: Rect, data: &Curves, group: &str, total: usize)
     let mut list = rect;
     list.max.x = plot.min.x;
     let grid = Rect::from_min_max(plot.min + vec2(70., 18.), plot.max - vec2(50., 74.));
+    let (res, [start, span]) = canvas.curve_input(ui, plot);
     let cursor = ui
         .ctx()
         .pointer_hover_pos()
         .filter(|m| grid.contains(*m) && ui.rect_contains_pointer(grid));
-    let day =
-        cursor.map(|m| (m.x - grid.left()) / grid.width() * value(&data.model["horizon"]) as f32);
+    let day = cursor.map(|m| {
+        (start + span * (m.x - grid.left()) / grid.width()) * value(&data.model["horizon"]) as f32
+    });
+    let pinned = selected
+        .filter(|_| group == "task")
+        .and_then(|i| series.iter().position(|s| s["key"] == plan.row(i)["id"]));
+    let mut clicked = None;
+    let near = day.zip(cursor).and_then(|(d, m)| {
+        let pct = (grid.bottom() - m.y) * 100. / grid.height();
+        if !(0.5..99.5).contains(&pct) {
+            return None;
+        }
+        data.paths
+            .iter()
+            .enumerate()
+            .filter_map(|(i, path)| {
+                let j = path.partition_point(|&(x, _)| x < d);
+                if j == 0 || j >= path.len() {
+                    return None;
+                }
+                let (a, b) = path[j - 1];
+                let (c, e) = path[j];
+                let y = b + (e - b) * (d - a) / (c - a).max(0.00001);
+                let gap = (pct - y).abs() * grid.height() / 100.;
+                (gap < 8.).then_some((i, gap))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    });
+    if let Some(i) = near
+        && res.clicked()
+    {
+        clicked = Some((i, res.double_clicked()));
+    }
     let title = match group {
         "group" => "分区",
         "owner" => "班组",
-        _ if series.len() == total => "全部工序",
+        _ if series.len() == plan.active_tasks => "全部工序",
         _ => "主要工序",
     };
     let right = day.map_or_else(
@@ -998,66 +1311,105 @@ fn slope_view(ui: &mut Ui, rect: Rect, data: &Curves, group: &str, total: usize)
             .layout(Layout::top_down(Align::Min)),
     );
     pane.set_clip_rect(list.intersect(ui.clip_rect()));
-    let mut highlight = None;
-    ScrollArea::vertical()
+    let mut highlight = near.or(pinned);
+    let mut scroll = ScrollArea::vertical()
         .id_salt(("slope-list", group, series.len()))
-        .auto_shrink([false, false])
-        .show_rows(&mut pane, 32., series.len(), |ui, range| {
-            for i in range {
-                let row = &series[i];
-                let name = s(&row["name"]);
-                let critical = row["critical"] == true;
-                let (r, response) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::hover());
-                let hovered = response.hovered();
-                let p = ui.painter();
-                if hovered {
-                    highlight = Some(i);
-                    p.rect_filled(r, 3., SELECT);
-                }
-                let y = r.center().y;
-                p.hline(
-                    (r.left() + 14.)..=(r.left() + 32.),
-                    y,
-                    Stroke::new(3_f32, curve_color(i)),
-                );
-                let amount = if let Some(d) = day {
-                    format!("{:.1}%", progress_at(row, d))
-                } else if group == "task" {
-                    format!("{} 天", value(&row["duration"]))
+        .auto_shrink([false, false]);
+    if std::mem::take(&mut canvas.focus_slope)
+        && let Some(i) = pinned
+    {
+        scroll = scroll.vertical_scroll_offset((i as f32 - 2.).max(0.) * 32.);
+    }
+    scroll.show_rows(&mut pane, 32., series.len(), |ui, range| {
+        for i in range {
+            let row = &series[i];
+            let name = s(&row["name"]);
+            let critical = row["critical"] == true;
+            let (r, response) = ui.allocate_exact_size(
+                vec2(ui.available_width(), 32.),
+                if group == "task" {
+                    Sense::click()
                 } else {
-                    format!("{} 项", value(&row["taskCount"]))
-                };
-                let label = fit(name, r.width() - 120., 13.5);
-                p.text(
-                    pos2(r.left() + 40., y),
-                    Align2::LEFT_CENTER,
-                    label.as_ref(),
-                    FontId::proportional(13.5),
-                    if critical { RED } else { INK },
-                );
-                p.text(
-                    pos2(r.right() - 18., y),
-                    Align2::RIGHT_CENTER,
-                    amount,
-                    FontId::proportional(12.5),
-                    if day.is_some() { TEAL } else { MUTED },
-                );
-                if hovered {
-                    response.on_hover_text(if critical {
-                        format!("{name}   ·   关键工作")
-                    } else {
-                        name.to_owned()
-                    });
-                }
+                    Sense::hover()
+                },
+            );
+            if response.clicked() {
+                clicked = Some((i, response.double_clicked()))
             }
-        });
+            let hovered = response.hovered();
+            let p = ui.painter();
+            if hovered {
+                highlight = Some(i);
+            }
+            if hovered || highlight == Some(i) {
+                p.rect_filled(r, 3., SELECT);
+            }
+            let y = r.center().y;
+            p.hline(
+                (r.left() + 14.)..=(r.left() + 32.),
+                y,
+                Stroke::new(3_f32, curve_color(i)),
+            );
+            let amount = if let Some(d) = day {
+                format!("{:.1}%", progress_at(row, d))
+            } else if group == "task" {
+                format!("{} 天", value(&row["duration"]))
+            } else {
+                format!("{} 项", value(&row["taskCount"]))
+            };
+            let label = fit(name, r.width() - 120., 13.5);
+            p.text(
+                pos2(r.left() + 40., y),
+                Align2::LEFT_CENTER,
+                label.as_ref(),
+                FontId::proportional(13.5),
+                if critical { RED } else { INK },
+            );
+            p.text(
+                pos2(r.right() - 18., y),
+                Align2::RIGHT_CENTER,
+                amount,
+                FontId::proportional(12.5),
+                if day.is_some() { TEAL } else { MUTED },
+            );
+            if hovered {
+                response.on_hover_text(if critical {
+                    format!("{name}   ·   关键工作")
+                } else {
+                    name.to_owned()
+                });
+            }
+        }
+    });
     let mut ink = Ink::Screen(ui.painter_at(plot), plot.min);
-    data.draw(&mut ink, plot.width(), plot.height(), None, highlight);
-    if let Some(m) = cursor {
+    data.draw_window(
+        &mut ink,
+        [plot.width(), plot.height()],
+        None,
+        highlight,
+        [start, span],
+    );
+    if let Some((m, d)) = cursor.zip(day) {
         let x = m.x - plot.left();
         ink.dash(x, 18., x, plot.height() - 74., 1., MUTED);
+        let mut tip = day_caption(plan, d);
+        if let Some(i) = highlight {
+            let row = &series[i];
+            let pct = progress_at(row, d);
+            ink.dot(
+                x,
+                grid.bottom() - plot.top() - grid.height() * (pct as f32 / 100.),
+                4.,
+                WHITE,
+                curve_color(i),
+            );
+            tip += &format!("\n{}    {pct:.1}%", s(&row["name"]));
+        }
+        res.on_hover_text(tip);
     }
+    clicked
+        .filter(|_| group == "task")
+        .and_then(|(k, edit)| plan.ids.get(s(&series[k]["key"])).map(|&i| (i, edit)))
 }
 
 use crate::editor::Popup;

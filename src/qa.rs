@@ -14,6 +14,7 @@ pub struct Capture {
     benchmarks: V,
     frame_cost: Vec<f64>,
     frame_time: Vec<f64>,
+    limit_sample: Option<materials::Draft>,
     last: Instant,
 }
 impl Capture {
@@ -31,6 +32,7 @@ impl Capture {
             benchmarks: json!({}),
             frame_cost: vec![],
             frame_time: vec![],
+            limit_sample: None,
             last: Instant::now(),
             t0: Instant::now(),
             step: Instant::now(),
@@ -54,6 +56,7 @@ impl Capture {
         }
         if self.mode == "stress" && self.idx == 1 {
             if self.frames == 0 {
+                app.locate(0);
                 let mut edits = vec![];
                 let n = app.plan.len();
                 for k in 0..80 {
@@ -125,6 +128,36 @@ impl Capture {
                 {
                     self.stats[self.idx]["slope"] = json!({"group":app.style.group,"mode":app.style.settings()["slopeCount"],"available":app.plan.active_tasks,"lines":chart.paths.len()});
                 }
+                if (30..=33).contains(&self.idx) {
+                    let kind = if app.zone_summary() {
+                        "overview"
+                    } else if matches!(app.group, editor::ZoneFilter::One(_)) {
+                        "single"
+                    } else {
+                        "details"
+                    };
+                    let mut network = json!({"mode":kind,"ranked":app.style.ranked,"zones":app.groups.len(),
+                        "overview_rows":app.zones.len(),"matches":app.rows.len(),"first_row":app.rows.first()});
+                    if let Some(d) = &app.zone_detail {
+                        network["events"] = d.event_count.into();
+                        network["cross"] = d.cross_count.into();
+                        network["days"] = json!(d.window(false));
+                        network["levels"] = json!(d.window(true));
+                    }
+                    self.stats[self.idx]["network"] = network;
+                }
+                if (34..=36).contains(&self.idx) {
+                    self.stats[self.idx]["estimate"] = json!({"preview":app.modal == editor::Popup::Ai && app.docs.active && !app.docs.reviewing,
+                        "resources":app.docs.resources.open,"results":app.docs.resources.results});
+                }
+                if self.idx == 37 {
+                    self.stats[self.idx]["limits"] = json!({"expanded":app.docs.limit_editor.expanded,"caps":app.docs.opts.caps.len(),"balance":app.docs.opts.balance});
+                }
+                if (38..=39).contains(&self.idx) {
+                    let panel = &app.docs.resources;
+                    self.stats[self.idx]["limits"] = json!({"open":panel.open&&panel.limits,
+                        "confirm":panel.can_confirm(),"issues":panel.report.issues,"peaks":panel.report.totals});
+                }
                 self.idx += 1;
                 self.frames = 0;
                 self.waiting = false;
@@ -143,7 +176,7 @@ impl Capture {
                     self.mode = "fast".into()
                 }
             }
-            if (self.mode == "fast" && self.idx >= 1) || self.idx >= 19 {
+            if (self.mode == "fast" && self.idx >= 1) || self.idx >= 40 {
                 let v = json!({"render":app.render,"first_frame_ms":self.first,"screens":self.stats,"benchmarks":self.benchmarks});
                 fs::write(
                     self.out.join("window.json"),
@@ -158,7 +191,7 @@ impl Capture {
                 0..=4 => app.set_view(VIEWS[self.idx]),
                 5 => {
                     app.set_view(View::Bars);
-                    app.selected = Some(0);
+                    app.locate(0);
                     app.edit(false)
                 }
                 6 => {
@@ -213,6 +246,176 @@ impl Capture {
                         app.docs.open(d);
                     }
                 }
+                19 => {
+                    app.dismiss();
+                    app.set_view(View::Net);
+                    app.canvas.list = true;
+                    let i = 1.min(app.plan.len() - 1);
+                    app.locate(i);
+                    app.start_link(i);
+                }
+                20 => {
+                    app.set_view(View::Bars);
+                    app.style.zoom = 1.5;
+                }
+                21 => {
+                    app.set_view(View::Slope);
+                    app.picker.open = false;
+                    app.canvas.list = false;
+                    app.canvas.curve_zoom = 2.;
+                }
+                22 => {
+                    app.set_view(View::Net);
+                    app.style.ranked = true;
+                }
+                27 => {
+                    let b = &mut app.docs.ledger.as_mut().unwrap().book;
+                    b.level = boq::ZONE_WORK;
+                    let mut docs = b.prepared().unwrap();
+                    let resources = "工序,班组,班组数量,班组总数,人数,总人数,机械名称,机械数量,机械总数,每日班次,台班工效(m²/台班),有效率\n水泥稳定碎石基层,基层班,1,2,6,12,摊铺机,1,1,1,200,80%";
+                    docs.push((
+                        2,
+                        draft::material("施组机械与人员.csv", resources.as_bytes()).unwrap(),
+                    ));
+                    let mut options = b.options.clone();
+                    options.mode = 2;
+                    let mut d = materials::compile(&app.root, &options, docs).unwrap();
+                    // 演示并行工作面争用一台机械。
+                    for r in &mut d.rows {
+                        r.include = r.assignment.generated;
+                        r.pre.clear();
+                        r.manual = true;
+                    }
+                    d.controls.clear();
+                    d.nodes.clear();
+                    d.span.clear();
+                    d.due.clear();
+                    crate::optimize::run(&mut d).unwrap();
+                    let data = serde_json::to_vec_pretty(&d.project().unwrap()).unwrap();
+                    files::write_new(&self.out.join("工效错峰.json"), &data).unwrap();
+                    self.limit_sample = Some(d.clone());
+                    app.docs.open(d);
+                    app.docs.resources.open = true;
+                }
+                28 => {
+                    app.docs.resources.results = true;
+                }
+                29 => {
+                    app.dismiss();
+                    app.set_view(View::Bars);
+                    app.open_zone(s(&app.plan.row(0)["group"]).to_string());
+                }
+                30 => {
+                    app.set_view(View::Net);
+                    app.style.ranked = false;
+                    app.group.clear();
+                    app.refilter();
+                    app.scroll = Some(0.);
+                }
+                31 => {
+                    app.open_zone(inspected_zone(&app.plan));
+                }
+                32 => {
+                    app.style.ranked = true;
+                }
+                33 => {
+                    app.style.ranked = false;
+                    app.group = editor::ZoneFilter::Details;
+                    app.refilter();
+                    app.scroll = Some(0.);
+                }
+                34 => {
+                    // 复用第 23 阶段清单和节点。第 27 阶段施组仅附加到临时副本。
+                    let b = &app.docs.ledger.as_ref().unwrap().book;
+                    let docs = b.prepared().unwrap();
+                    assert!(docs.iter().all(|(kind, _)| *kind != 2));
+                    let opts = materials::Options {
+                        estimate: true,
+                        ..b.options.clone()
+                    };
+                    let draft = materials::compile(&app.root, &opts, docs).unwrap();
+                    let data = serde_json::to_vec_pretty(&draft.project().unwrap()).unwrap();
+                    files::write_new(&self.out.join("无施组工效估算.json"), &data).unwrap();
+                    app.docs.open(draft);
+                    app.modal = editor::Popup::Ai;
+                }
+                35 => app.docs.resources.open = true,
+                36 => app.docs.resources.results = true,
+                37 => {
+                    app.docs = Default::default();
+                    app.docs.limit_editor.expanded = true;
+                    app.docs.opts.caps = [
+                        ("班组", "", 2),
+                        ("人员", "", 12),
+                        ("机械", "", 1),
+                        ("机械", "摊铺机", 1),
+                    ]
+                    .into_iter()
+                    .map(|(kind, name, limit)| crate::limits::Cap {
+                        kind: kind.into(),
+                        name: name.into(),
+                        limit,
+                    })
+                    .collect();
+                }
+                38 | 39 => {
+                    // 沿用第 27 阶段两工作面各需 6 人的已核定工效。再现人员不足时的确认拦截。
+                    let mut d = self.limit_sample.as_ref().unwrap().clone();
+                    d.balance = app.docs.opts.balance;
+                    d.caps = app.docs.opts.caps.clone();
+                    d.span = "15".into();
+                    let title = if self.idx == 39 {
+                        d.caps.iter_mut().find(|v| v.kind == "人员").unwrap().limit = 4;
+                        "投入超限试排"
+                    } else {
+                        "限额均衡试排"
+                    };
+                    if let Err(e) = crate::estimate::optimize(&mut d) {
+                        assert_eq!(self.idx, 39, "{}", e.1);
+                        d.notice = e.1;
+                    }
+                    let data = serde_json::to_vec_pretty(&d.project().unwrap()).unwrap();
+                    files::write_new(&self.out.join(format!("{title}.json")), &data).unwrap();
+                    app.docs.open(d);
+                    app.docs.resources.open = true;
+                    app.docs.resources.limits = true;
+                }
+                26 => {
+                    let mut b = app.docs.ledger.take().unwrap().book;
+                    b.level = boq::ZONE_PART;
+                    app.docs.review(b);
+                }
+                25 => {
+                    app.docs.show_controls = true;
+                }
+                23 | 24 => {
+                    app.modal = editor::Popup::Ai;
+                    app.docs.active = true;
+                    if self.idx == 23 {
+                        let opts = materials::Options {
+                            ai: false,
+                            estimate: false,
+                            fit: true,
+                            start: "2027-01-01".into(),
+                            span: "120".into(),
+                            title: "分区道路试排（演示）".into(),
+                            ..Default::default()
+                        };
+                        let text = "序号,项目编码,项目名称,单位,工程量\n1,,道路工程,,\n1.1,,东区道路,,\n1.1.1,Q01,土方回填（利用方）,m³,1500\n1.1.2,Q02,土方回填（取土）,m3,600\n1.1.3,Q03,运距每增减一公里费用,m³·km,60\n1.1.4,Q04,铺筑碎石垫层,m³,500\n1.1.5,Q05,水泥稳定碎石基层,m²,800\n1.1.6,Q06,道路面层砼,m³,180\n1.1.7,Q07,临时设施,总额,1\n1.2,,西区道路,,\n1.2.1,Q08,土方回填,m³,600\n1.2.2,Q09,水泥稳定碎石基层,m²,500\n1.2.3,Q10,道路面层砼,m³,90\n合计,,,,";
+                        let doc = draft::material("道路分项.csv", text.as_bytes()).unwrap();
+                        let t=draft::material("道路节点.txt","重要节点工期：2027年2月15日前提交东区工作面；2027年4月28日完成西区道路。".as_bytes()).unwrap();
+                        app.docs
+                            .review(boq::Book::new(vec![(0, doc), (1, t)], opts));
+                    } else {
+                        let b = &app.docs.ledger.as_ref().unwrap().book;
+                        let draft =
+                            materials::compile(&app.root, &b.options, b.prepared().unwrap())
+                                .unwrap();
+                        let data = serde_json::to_vec_pretty(&draft.project().unwrap()).unwrap();
+                        files::write_new(&self.out.join("归并初排.json"), &data).unwrap();
+                        app.docs.open(draft);
+                    }
+                }
                 _ => {}
             }
         }
@@ -225,12 +428,39 @@ impl Capture {
             return false;
         }
         self.frames += 1;
-        if self.frames == 4 {
+        if self.frames == if (15..=18).contains(&self.idx) { 16 } else { 4 } {
             self.waiting = true;
             c.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()))
         }
         false
     }
+}
+
+// 优先展示一个有跨区交接且能在首屏看清的分区，无接口时沿用首个有效分区。
+fn inspected_zone(p: &Plan) -> String {
+    let group = |i| s(&p.row(i)["group"]).trim();
+    let mut counts = std::collections::HashMap::<&str, (usize, usize)>::new();
+    for (i, row) in p.data.rows.iter().enumerate() {
+        let dest = group(i);
+        counts.entry(dest).or_default().0 += 1;
+        for e in row["predecessors"].as_array().into_iter().flatten() {
+            let src = group(p.ids[s(&e["id"])]);
+            if src != dest {
+                counts.entry(src).or_default().1 += 1;
+                counts.entry(dest).or_default().1 += 1;
+            }
+        }
+    }
+    (0..p.len())
+        .rev()
+        .map(group)
+        .filter(|name| !name.is_empty())
+        .max_by_key(|name| {
+            let (n, cross) = counts[name];
+            (cross > 0 && (3..=14).contains(&n), cross)
+        })
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn summary(values: &mut [f64]) -> V {

@@ -1,3 +1,5 @@
+#[path = "net_canvas.rs"]
+mod net_canvas;
 use crate::{V, ink::*, plan::*};
 use chrono::{Datelike, Duration, NaiveDate};
 use lantu::project::{date, numeric, text};
@@ -66,6 +68,8 @@ pub struct Style {
     pub height: f32,
     pub zoom: f32,
     pub shift: f32,
+    // 仅用于当前屏幕的分区网络。保存、打印均沿用工程坐标。
+    pub net_window: Option<(i64, i64)>,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -83,6 +87,7 @@ impl Default for Style {
             height: 42.,
             zoom: 1.,
             shift: 0.,
+            net_window: None,
         }
     }
 }
@@ -154,7 +159,9 @@ impl Frame<'_> {
         (self.width - self.left - 48.).max(1.)
     }
     pub fn units(&self) -> f32 {
-        if let Some(g) = self.net.filter(|_| self.style.ranked) {
+        if let Some((lo, hi)) = self.style.net_window {
+            (hi - lo).max(1) as f32
+        } else if let Some(g) = self.net.filter(|_| self.style.ranked) {
             g.max_rank.max(1) as f32
         } else if self.style.view == View::Table {
             self.p.months.len() as f32
@@ -191,13 +198,14 @@ impl Frame<'_> {
             (a, self.pos(days[t.end() as usize]) + self.scale())
         }
     }
-    fn node(&self, i: usize) -> f32 {
+    pub(crate) fn node(&self, i: usize) -> f32 {
         let g = self.net.unwrap();
-        self.x(if self.style.ranked {
-            g.ranks[i] as f32
+        let d = if self.style.ranked {
+            g.ranks[i]
         } else {
-            g.times[i] as f32
-        })
+            g.times[i]
+        };
+        self.x((d - self.style.net_window.map_or(0, |w| w.0)) as f32)
     }
     fn ticks(&self) -> Vec<(f32, String, String)> {
         let mut ticks = vec![];
@@ -220,6 +228,10 @@ impl Frame<'_> {
                         ticks.push((x, m.label.clone(), format!("{} 日", m.b - m.a)))
                     }
                 } else {
+                    let d = d + self.style.net_window.map_or(0, |w| w.0);
+                    if self.style.net_window.is_some_and(|w| d > w.1) {
+                        break;
+                    }
                     let label = if self.style.ranked {
                         format!("第 {} 层", d + 1)
                     } else {
@@ -292,36 +304,41 @@ impl Frame<'_> {
         let (name, dur, start, end) = self.columns();
         let y = HEADER * 0.5;
         c.label(13., y, 13., -1, MUTED, "编号");
-        c.label(name, y, 13., -1, INK, "工作名称");
-        c.label(dur, y, 13., 0, INK, "工期");
-        if self.left >= 460. {
+        if self.left >= 300. {
+            c.label(name, y, 13., -1, INK, "工作名称");
+            c.label(dur, y, 13., 0, INK, "工期");
+            if self.left >= 460. {
+                c.label(
+                    start,
+                    y,
+                    13.,
+                    0,
+                    INK,
+                    if self.net.is_some() {
+                        "起讫事件"
+                    } else {
+                        "开始"
+                    },
+                );
+            }
             c.label(
-                start,
+                end,
                 y,
                 13.,
                 0,
                 INK,
                 if self.net.is_some() {
-                    "起讫事件"
+                    "时差"
+                } else if self.left >= 460. {
+                    "完成"
                 } else {
-                    "开始"
+                    "完成率"
                 },
             );
         }
-        c.label(
-            end,
-            y,
-            13.,
-            0,
-            INK,
-            if self.net.is_some() {
-                "时差"
-            } else if self.left >= 460. {
-                "完成"
-            } else {
-                "完成率"
-            },
-        );
+        self.time_header(c);
+    }
+    pub(crate) fn time_header(&self, c: &mut Ink<'_>) {
         c.clip(self.left, 0., self.width - self.left, HEADER, "head", |c| {
             for (x, a, b) in self.ticks() {
                 let mid = if self.style.view == View::Table {
@@ -336,6 +353,21 @@ impl Frame<'_> {
         });
         c.line(0., HEADER - 0.5, self.width, HEADER - 0.5, 1., LINE);
         c.line(self.left, 0., self.left, HEADER, 1., LINE);
+    }
+    pub(crate) fn time_grid(&self, c: &mut Ink<'_>, y0: f32, h: f32) {
+        if self.style.view == View::Bars && self.scale() >= 6. {
+            let a = (self.style.shift / self.scale()).floor() as i64;
+            let b = ((self.style.shift + self.space() + 24.) / self.scale()).ceil() as i64;
+            for k in a..=b.min(self.p.span() - 1) {
+                let day = self.p.start() + Duration::days(k);
+                if self.p.calc.days.binary_search(&day).is_err() {
+                    c.rect(self.x(k as f32), y0, self.scale(), h, 0., rgb(0xeff2f5))
+                }
+            }
+        }
+        for (x, _, _) in self.ticks() {
+            c.line(x, y0, x, y0 + h, 0.8, LINE)
+        }
     }
     pub fn body(&self, c: &mut Ink<'_>, range: Range<usize>, y0: f32) {
         if range.is_empty() {
@@ -363,8 +395,32 @@ impl Frame<'_> {
             if z.critical() {
                 c.rect(0., yc - rh / 2. + 4., 3., rh - 8., 1., RED)
             }
+            if self.net.is_some()
+                && !s(&t["group"]).is_empty()
+                && (j == 0 || self.p.row(self.rows[j - 1])["group"] != t["group"])
+            {
+                c.line(
+                    0.,
+                    yc - rh / 2.,
+                    self.width,
+                    yc - rh / 2.,
+                    1.4,
+                    rgb(0x9acac8),
+                )
+            }
             c.line(0., yc + rh / 2., self.width, yc + rh / 2., 0.8, LINE);
             let fs = if self.print { 13.5 } else { 14. };
+            if self.left < 300. {
+                c.label(
+                    12.,
+                    yc,
+                    12.5,
+                    -1,
+                    if z.critical() { RED } else { TEAL },
+                    &fit(s(&t["id"]), self.left - 18., 12.5),
+                );
+                continue;
+            }
             c.label(
                 12.,
                 yc,
@@ -373,12 +429,17 @@ impl Frame<'_> {
                 MUTED,
                 &fit(s(&t["id"]), name - 17., 12.5),
             );
+            let (group, owner) = (s(&t["group"]), s(&t["owner"]));
+            let combined;
             let extra = if self.print {
                 ""
-            } else if !s(&t["owner"]).is_empty() {
-                s(&t["owner"])
+            } else if !group.is_empty() && !owner.is_empty() && group != owner {
+                combined = format!("{group} · {owner}");
+                &combined
+            } else if !group.is_empty() {
+                group
             } else {
-                s(&t["group"])
+                owner
             };
             let second = rh >= 40. && !extra.is_empty();
             c.label(
@@ -429,20 +490,11 @@ impl Frame<'_> {
             }
         }
         c.clip(self.left, y0, self.width - self.left, h, "body", |c| {
-            if self.style.view == View::Bars && self.scale() >= 6. {
-                let a = (self.style.shift / self.scale()).floor() as i64;
-                let b = ((self.style.shift + self.space() + 24.) / self.scale()).ceil() as i64;
-                for k in a..=b.min(self.p.span() - 1) {
-                    let day = self.p.start() + Duration::days(k);
-                    if self.p.calc.days.binary_search(&day).is_err() {
-                        c.rect(self.x(k as f32), y0, self.scale(), h, 0., rgb(0xeff2f5))
-                    }
-                }
+            self.time_grid(c, y0, h);
+            if let Some(g) = self.net {
+                self.network_body(c, g, range.clone(), y0);
+                return;
             }
-            for (x, _, _) in self.ticks() {
-                c.line(x, y0, x, y0 + h, 0.8, LINE)
-            }
-            let show = |j| range.contains(&j);
             if self.style.links && self.style.view == View::Bars {
                 for j in range.clone() {
                     let i = self.rows[j];
@@ -475,39 +527,9 @@ impl Frame<'_> {
                         c.line(x1, y1, tail, y1, 1., color);
                         c.line(tail, y1, tail, corner, 1., color);
                         c.line(tail, corner, x2, corner, 1., color);
-                        c.line(x2, corner, x2, y(j) - sign * 7., 1., color);
-                        c.arrow(x2, y(j) - sign * 7., 0., sign, color);
-                    }
-                }
-            }
-            if let Some(g) = self.net {
-                let lane = |a: usize| self.order[g.lanes[a]];
-                for j0 in range.clone() {
-                    for &index in &g.routes[self.rows[j0]] {
-                        let (a, b, critical, ref name) = g.dummies[index];
-                        let (i, j) = (lane(a), lane(b));
-                        if i == usize::MAX || j == usize::MAX || (i != j0 && show(i)) {
-                            continue;
-                        }
-                        let (x1, x2) = (self.node(a), self.node(b));
-                        let (y1, y2) = (
-                            y(i).clamp(y0 - 12., y0 + h + 12.),
-                            y(j).clamp(y0 - 12., y0 + h + 12.),
-                        );
-                        let col = if critical { RED } else { rgb(0x839bad) };
-                        let offset = if i == j { -rh * 0.37 } else { 0. };
-                        c.dash(x1, y1, x1, y2 + offset, 1.1, col);
-                        c.dash(x1, y2 + offset, x2, y2 + offset, 1.1, col);
-                        if (x1 - x2).abs() > 22. {
-                            let sign = (x2 - x1).signum();
-                            c.arrow(x2 - 10. * sign, y2 + offset, sign, 0., col)
-                        } else if i != j {
-                            let sign = (y2 - y1).signum();
-                            c.arrow(x2, y2 - sign * 10., 0., sign, col)
-                        }
-                        if !name.is_empty() && (x1 - x2).abs() > 65. {
-                            c.label((x1 + x2) / 2., y2 - 10., 11., 0, MUTED, name)
-                        }
+                        let bar_edge = (rh * 0.2).clamp(7., 9.);
+                        c.line(x2, corner, x2, y(j) - sign * bar_edge, 1., color);
+                        c.arrow(x2, y(j) - sign * bar_edge, 0., sign, color);
                     }
                 }
             }
@@ -520,6 +542,7 @@ impl Frame<'_> {
                 let col = if z.critical() { RED } else { TEAL };
                 match self.style.view {
                     View::Bars => {
+                        let half = (rh * 0.2).clamp(7., 9.);
                         if self.style.baseline
                             && let (Some(start), Some(finish)) = (
                                 date(s(&row["baseline"]["start"])),
@@ -529,7 +552,7 @@ impl Frame<'_> {
                             let x = self.pos(start);
                             c.rect(
                                 x,
-                                yc + 9.,
+                                yc + half + 2.,
                                 (self.pos(finish) + self.scale() - x).max(2.),
                                 3.,
                                 1.,
@@ -541,71 +564,23 @@ impl Frame<'_> {
                         } else {
                             let w = (b - a).max(2.5);
                             let ratio = numeric(&row["progress"]).unwrap_or(0.) as f32 * 0.01;
-                            c.rect(
-                                a,
-                                yc - 6.5,
-                                w,
-                                13.,
-                                3.,
-                                if z.critical() {
-                                    rgb(0xef8069)
-                                } else {
-                                    rgb(0x3ab1ad)
-                                },
-                            );
+                            c.rect(a, yc - half, w, half * 2., 3., col);
                             if ratio > 0. {
                                 c.rect(
                                     a,
-                                    yc - 6.5,
+                                    yc - half,
                                     w * ratio,
-                                    13.,
+                                    half * 2.,
                                     3.,
                                     if z.critical() {
-                                        rgb(0xba382b)
+                                        rgb(0x96322a)
                                     } else {
-                                        rgb(0x006861)
+                                        rgb(0x005757)
                                     },
                                 )
                             }
-                            if w > 70. {
-                                c.label(
-                                    (a + b) / 2.,
-                                    yc,
-                                    12.,
-                                    0,
-                                    WHITE,
-                                    &format!("{} 天", z.ef - z.es),
-                                )
-                            }
                         }
-                    }
-                    View::Net => {
-                        let g = self.net.unwrap();
-                        let (u, v) = g.ends[i];
-                        for (id, x) in [(u, a), (v, b)] {
-                            let q = self.order[g.lanes[id]];
-                            if q != usize::MAX && q != j {
-                                c.line(x, y(q).clamp(y0, y0 + h), x, yc, 1.25, col)
-                            }
-                        }
-                        if b - a > 24. {
-                            c.line(a, yc, b - 9., yc, 2., col);
-                            c.arrow(b - 9., yc, 1., 0., col)
-                        } else if z.es == z.ef {
-                            c.diamond(a, yc, col)
-                        } else {
-                            c.line(a, yc, b.max(a + 3.), yc, 3., col)
-                        }
-                        if b - a > 91. {
-                            c.label(
-                                (a + b) / 2.,
-                                yc - 10.,
-                                12.,
-                                0,
-                                col,
-                                &format!("{} d", z.ef - z.es),
-                            )
-                        }
+                        self.bar_caption(c, i, yc, col);
                     }
                     View::Table => {
                         let first = (self.style.shift / self.scale()).floor() as usize;
@@ -637,55 +612,6 @@ impl Frame<'_> {
                         }
                     }
                     _ => {}
-                }
-            }
-            if let Some(g) = self.net {
-                for j in range.clone() {
-                    let i = self.rows[j];
-                    let (u, v) = g.ends[i];
-                    let (x1, x2) = self.pair(i);
-                    let col = if self.p.calc.times[i].critical() {
-                        RED
-                    } else {
-                        TEAL
-                    };
-                    if x2 - x1 < 24. {
-                        let yc = y(j);
-                        if x2 - x1 < 2. {
-                            c.diamond(x1, yc, col)
-                        } else {
-                            c.dot(x1, yc, 2., WHITE, col);
-                            c.arrow(x2, yc, 1., 0., col)
-                        }
-                        let label = format!("{u}→{v}");
-                        let lw = label.len() as f32 * 6.6 + 3.;
-                        let left = x2 + lw + 9. > self.width;
-                        let tx = if left { x1 - lw - 7. } else { x2 + 7. };
-                        c.rect(tx - 1., yc - 14., lw, 15., 3., WHITE);
-                        c.label(tx + 2., yc - 6.5, 12., -1, col, &label)
-                    } else {
-                        for (node, x) in [(u, x1), (v, x2)] {
-                            if x < self.left - 16. || x > self.width + 16. {
-                                continue;
-                            }
-                            let small = node >= 1000;
-                            c.dot(x, y(j), if small { 12. } else { 10. }, WHITE, col);
-                            c.label(
-                                x,
-                                y(j),
-                                if small {
-                                    8.5
-                                } else if node > 99 {
-                                    10.
-                                } else {
-                                    12.
-                                },
-                                0,
-                                INK,
-                                &node.to_string(),
-                            );
-                        }
-                    }
                 }
             }
         });
@@ -810,6 +736,16 @@ impl Curves {
         page: Option<usize>,
         highlight: Option<usize>,
     ) {
+        self.draw_window(c, [w, h], page, highlight, [0., 1.]);
+    }
+    pub fn draw_window(
+        &self,
+        c: &mut Ink<'_>,
+        [w, h]: [f32; 2],
+        page: Option<usize>,
+        highlight: Option<usize>,
+        [start, span]: [f32; 2],
+    ) {
         if let Some(err) = self.model["issues"][0].as_str() {
             c.label(24., 60., 15., -1, RED, &fit(err, w - 45., 15.));
             return;
@@ -837,7 +773,7 @@ impl Curves {
         };
         let grid_w = (w - 120.).max(50.);
         let grid_h = (h - top - 74.).max(45.);
-        let x = |a: f32| 70. + grid_w * a / horizon;
+        let x = |a: f32| 70. + grid_w * (a / horizon - start) / span;
         let y = |v: f32| top + grid_h * (1. - v / 100.);
         let legend = |c: &mut Ink<'_>, i: usize, name: &str, col| {
             let width = (w - 60.) / cols as f32;
@@ -849,17 +785,29 @@ impl Curves {
         for i in 0..=10 {
             let a = i as f32 * 10.;
             let yy = y(a);
-            let xx = x(horizon * a / 100.);
-            c.line(70., yy, x(horizon), yy, 1., LINE);
-            c.line(xx, top, xx, y(0.), 1., LINE);
+            c.line(70., yy, grid_w + 70., yy, 1., LINE);
             c.label(58., yy, 13., 1, MUTED, &format!("{a:.0}%"));
+        }
+        let divisions = ((grid_w / 56.) as usize)
+            .clamp(2, 10)
+            .min((span * horizon).ceil() as usize)
+            .max(1);
+        for i in 0..=divisions {
+            let part = i as f32 / divisions as f32;
+            let xx = 70. + part * grid_w;
+            let d = horizon * (start + span * part);
+            c.line(xx, top, xx, y(0.), 1., LINE);
             c.label(
                 xx,
                 y(0.) + 20.,
                 13.,
                 0,
                 MUTED,
-                &format!("{:.0}", horizon * a / 100.),
+                &if span < 1. && horizon * span < 10. {
+                    format!("{d:.1}")
+                } else {
+                    format!("{d:.0}")
+                },
             );
         }
         c.label(
@@ -906,7 +854,6 @@ impl Curves {
                     col,
                 );
             }
-            let mut last = None;
             let pts = &self.paths[first + i];
             let dense = self.slope && series.len() > SLOPES_PER_PAGE;
             let stroke = if active {
@@ -916,27 +863,35 @@ impl Curves {
             } else {
                 2.5
             };
-            for (j, &(day, progress)) in pts.iter().enumerate() {
-                let xx = x(day);
-                let yy = y(progress);
-                if let Some((a, b)) = last {
-                    if !matches!(c, Ink::Svg(_))
-                        && j + 1 < pts.len()
-                        && xx - a < 0.5
-                        && b - yy < 0.5
-                    {
-                        continue;
+            let trace = |c: &mut Ink<'_>| {
+                let mut last = None;
+                for (j, &(day, progress)) in pts.iter().enumerate() {
+                    let xx = x(day);
+                    let yy = y(progress);
+                    if let Some((a, b)) = last {
+                        if !matches!(c, Ink::Svg(_))
+                            && j + 1 < pts.len()
+                            && xx - a < 0.5
+                            && b - yy < 0.5
+                        {
+                            continue;
+                        }
+                        if base {
+                            c.dash(a, b, xx, yy, 1.6, col)
+                        } else {
+                            c.line(a, b, xx, yy, stroke, col)
+                        }
                     }
-                    if base {
-                        c.dash(a, b, xx, yy, 1.6, col)
-                    } else {
-                        c.line(a, b, xx, yy, stroke, col)
+                    if pts.len() < 22 && !base && (active || (!dense && highlight.is_none())) {
+                        c.dot(xx, yy, 3., WHITE, col)
                     }
+                    last = Some((xx, yy))
                 }
-                if pts.len() < 22 && !base && (active || (!dense && highlight.is_none())) {
-                    c.dot(xx, yy, 3., WHITE, col)
-                }
-                last = Some((xx, yy))
+            };
+            if span < 1. {
+                c.clip(69., top - 5., grid_w + 2., grid_h + 10., "window", trace)
+            } else {
+                trace(c)
             }
         }
         if !self.records.is_empty() {
@@ -946,14 +901,21 @@ impl Curves {
                 "累计实际进度",
                 RED,
             );
-            let mut old = None;
-            for &(d, v) in &self.records {
-                let (xx, yy) = (x(d), y(v));
-                if let Some((a, b)) = old {
-                    c.line(a, b, xx, yy, 2., RED)
+            let trace = |c: &mut Ink<'_>| {
+                let mut old = None;
+                for &(d, v) in &self.records {
+                    let (xx, yy) = (x(d), y(v));
+                    if let Some((a, b)) = old {
+                        c.line(a, b, xx, yy, 2., RED)
+                    }
+                    c.dot(xx, yy, 4., WHITE, RED);
+                    old = Some((xx, yy))
                 }
-                c.dot(xx, yy, 4., WHITE, RED);
-                old = Some((xx, yy))
+            };
+            if span < 1. {
+                c.clip(69., top - 5., grid_w + 2., grid_h + 10., "observed", trace)
+            } else {
+                trace(c)
             }
         }
     }

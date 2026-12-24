@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod ai;
 mod c_ui;
+mod canvas;
 mod charts;
 mod draft;
 mod editor;
@@ -9,18 +10,18 @@ mod exports;
 mod files;
 mod forms;
 mod ink;
-mod materials;
-mod material_ui;
 #[cfg(test)]
 mod material_tests;
-mod plan;
+mod material_ui;
+mod materials;
 mod picker;
-mod preferences;
-mod update;
+mod plan;
 mod plugins;
+mod preferences;
 mod qa;
 mod review;
 mod storage;
+mod update;
 mod workspace;
 use serde_json::{Value as V, json};
 use std::{
@@ -74,7 +75,25 @@ fn batch(op: &str, input: &Path, out: Option<&String>) -> Result<()> {
     }
     Ok(())
 }
+mod balance;
 mod bill;
+mod boq;
+mod boq_schedule;
+mod boq_tender;
+mod boq_ui;
+mod boq_work;
+mod estimate;
+mod flow;
+mod gates;
+mod handover;
+mod leveling;
+mod limits;
+mod optimize;
+mod rates;
+mod resource_input;
+mod resource_ui;
+mod resources;
+mod submittals;
 const APP: &str = "智能进度计划";
 fn run(args: &[String], started: Instant) -> Result<()> {
     let root = std::env::current_exe()?.parent().unwrap().to_path_buf();
@@ -199,7 +218,7 @@ fn run(args: &[String], started: Instant) -> Result<()> {
 fn main() {
     let started = Instant::now();
     let args = std::env::args().collect::<Vec<_>>();
-    let original_path=std::env::current_exe();
+    let original_path = std::env::current_exe();
     let inspect = args
         .iter()
         .position(|v| matches!(v.as_str(), "--inspect" | "--stress" | "--probe"))
@@ -238,11 +257,18 @@ fn main() {
         }
         std::process::exit(1)
     }
-    if update::RESTART.load(std::sync::atomic::Ordering::SeqCst) && let Ok(exe)=original_path {
-        let mut next=std::process::Command::new(&exe);
-        if let Some(pair)=args.windows(2).find(|a|a[0]=="--data-dir"){next.args(pair);}
-        if next.spawn().is_err(){
-            rfd::MessageDialog::new().set_title(APP).set_description("请从原快捷方式重新打开已更新的程序。").show();
+    if update::RESTART.load(std::sync::atomic::Ordering::SeqCst)
+        && let Ok(exe) = original_path
+    {
+        let mut next = std::process::Command::new(&exe);
+        if let Some(pair) = args.windows(2).find(|a| a[0] == "--data-dir") {
+            next.args(pair);
+        }
+        if next.spawn().is_err() {
+            rfd::MessageDialog::new()
+                .set_title(APP)
+                .set_description("请从原快捷方式重新打开已更新的程序。")
+                .show();
         }
     }
 }

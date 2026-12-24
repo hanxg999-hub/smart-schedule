@@ -57,6 +57,22 @@ pattern!(CODE, r"^([A-Za-z][A-Za-z0-9_.-]*)\s+[：:]?\s*(.+)$");
 pattern!(SEP, r"\t|\s{2,}");
 pattern!(NUMBER, r"^[-+]?(?:\d{1,3}(?:,\d{3})+|\d+|\.\d+)(?:\.\d+)?$");
 pattern!(
+    BOQ_NO,
+    r"^(?:[（(]?(?:\d{1,6}(?:[.．-]\d{1,6})*|[一二三四五六七八九十百千〇零]+)[）)．.、]?|第[一二三四五六七八九十百千〇零\d]+[章节部分])$"
+);
+pattern!(
+    AUXILIARY,
+    r"单价(?:分析|组成|构成|计算|汇总)|组价分析|单价表|综合单价明细|工料机(?:分析|汇总)|(?:材料|机械|人工)(?:价格|消耗量)表|汇总表|费用汇总|计价汇总|总价汇总|投标报价汇总"
+);
+pattern!(
+    PRICE,
+    r"(?:金额|单价|合价|总价|报价|总额|费用|人民币|万元|元[）)/]|^元$|[￥¥])"
+);
+pattern!(
+    HEADER_UNIT,
+    r"(?i)^[0-9]*(?:m[23²³]?|km[2²]?|cm[23²³]?|mm[23²³]?|kg|t|ha|㎡|㎥|吨|千克|立方米|平方米|延米|米|公里|公顷|根|座|处|项|块|台|套|个|榀|片|组|孔|跨|艘|株|辆|条|樘|扇|井|段|件|台班|工日)$"
+);
+pattern!(
     TOTAL,
     r"总工期|合同工期|标段工期|^说明|^本工程|^本项目|^其中|^注[：:]"
 );
@@ -123,7 +139,55 @@ pub fn template() -> Result<Vec<u8>> {
 #[derive(Default)]
 struct Sheet {
     cols: HashMap<String, usize>,
+    resource_table: bool,
     calendar: bool,
+    serial: Option<usize>,
+    unit_hint: String,
+    auxiliary: bool,
+    ambiguous: bool,
+    price: bool,
+}
+fn serial_value(value: &str) -> &str {
+    if BOQ_NO.is_match(value) { value } else { "" }
+}
+fn canonical_unit(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<String>()
+        .replace('³', "3")
+        .replace('²', "2")
+        .to_ascii_lowercase()
+}
+fn header_unit(value: &str) -> String {
+    let Some((_, suffix)) = value.split_once(['（', '(', '/', '[', '【', '：', ':']) else {
+        return String::new();
+    };
+    let unit = suffix
+        .trim_end_matches(['）', ')', ']', '】'])
+        .trim()
+        .trim_start_matches("计量单位")
+        .trim_start_matches("单位")
+        .trim_start_matches(['：', ':'])
+        .trim();
+    if HEADER_UNIT.is_match(&unit.split_whitespace().collect::<String>()) {
+        unit.into()
+    } else {
+        String::new()
+    }
+}
+fn name_priority(value: &str) -> usize {
+    match value {
+        "清单项目名称"
+        | "分部分项工程名称"
+        | "子目名称"
+        | "细目名称"
+        | "项目名称"
+        | "工程或费用名称"
+        | "工程项目名称"
+        | "工序名称"
+        | "工作名称" => 3,
+        "工作内容" | "工程名称" | "项目" => 1,
+        _ => 2,
+    }
 }
 struct Doc {
     planning: bool,
@@ -131,6 +195,7 @@ struct Doc {
     name: String,
     sources: Vec<V>,
     notes: Vec<V>,
+    resource_rows: Vec<V>,
     pages: Vec<V>,
     warnings: BTreeSet<String>,
     deadlines: BTreeSet<String>,
@@ -145,6 +210,7 @@ impl Doc {
             name: shorten(name, 220),
             sources: vec![],
             notes: vec![],
+            resource_rows: vec![],
             pages: vec![],
             warnings: BTreeSet::new(),
             deadlines: BTreeSet::new(),
@@ -177,9 +243,6 @@ impl Doc {
         {
             self.skipped += 1;
             return Ok(());
-        }
-        if self.sources.len() >= 2400 {
-            return Err("单份清单超过 2400 条，请按分部拆分".into());
         }
         for (k, max) in [
             ("code", 80),
@@ -299,6 +362,105 @@ impl Doc {
         );
         self.item(src, f, calendar)
     }
+    fn planning_row(
+        &mut self,
+        table: &Sheet,
+        values: &[String],
+        nonempty: &[&str],
+        mut src: V,
+    ) -> Result<()> {
+        let cell = |i: usize| values.get(i).map_or("", String::as_str).trim();
+        let field = |key: &str| table.cols.get(key).map_or("", |i| cell(*i));
+        let code = field("code");
+        let name = field("name");
+        let unit = field("unit");
+        let quantity = field("quantity");
+        // 序号与编码独立读取。缺编号时不从项目特征、单价或金额中猜数。
+        let serial = if let Some(i) = table.serial {
+            serial_value(cell(i))
+        } else if code.contains(['.', '．']) {
+            serial_value(code)
+        } else {
+            ""
+        };
+        let raw_code = if table.serial.is_some()
+            && table.serial == table.cols.get("code").copied()
+            && !serial.is_empty()
+        {
+            ""
+        } else {
+            code
+        };
+        let total =
+            |s: &str| SUM.is_match(s) || SUM.is_match(&s.split_whitespace().collect::<String>());
+        let has_total = total(name) || nonempty.iter().take(2).any(|v| total(v));
+        let pricing = table.price
+            && !table.cols.contains_key("quantity")
+            && !table.cols.contains_key("duration");
+        let misplaced = (!unit.is_empty() && NUMBER.is_match(unit))
+            || (!quantity.is_empty()
+                && (PRICE.is_match(quantity)
+                    || HEADER_UNIT.is_match(quantity)
+                        && !quantity.starts_with(|c: char| c.is_ascii_digit())))
+            || (!table.unit_hint.is_empty()
+                && !unit.is_empty()
+                && canonical_unit(&table.unit_hint) != canonical_unit(unit));
+        let alone = nonempty.len() == 1;
+        let lonely_title = alone
+            && (name == nonempty[0]
+                || (values.first().is_some_and(|v| v.trim() == nonempty[0])
+                    && serial.is_empty()
+                    && !NUMBER.is_match(nonempty[0])
+                    && nonempty[0].chars().any(char::is_alphabetic)));
+        let kind = if pricing
+            || (table.auxiliary
+                && !table.cols.contains_key("duration")
+                && !table.cols.contains_key("predecessors"))
+        {
+            "auxiliary"
+        } else if has_total {
+            self.skipped += 1;
+            "total"
+        } else if lonely_title {
+            "heading"
+        } else if name.is_empty() || alone || table.ambiguous || misplaced {
+            "uncertain"
+        } else {
+            ""
+        };
+        src["structured"] = true.into();
+        src["boqNo"] = serial.into();
+        src["rawCode"] = raw_code.into();
+        src["rawUnit"] = unit.into();
+        src["rawQuantity"] = quantity.into();
+        src["boqContext"] = (!kind.is_empty()).into();
+        src["boqKind"] = kind.into();
+        if !kind.is_empty() {
+            if kind == "uncertain" {
+                let sheet = src["sheet"].as_str().unwrap_or_default();
+                self.warnings.insert(format!("{sheet} 有缺名、错列或单位不一致的内容，仅保留原文待核，请核对项目特征与计量列。"));
+            }
+            src["name"] = shorten(if name.is_empty() { nonempty[0] } else { name }, 240).into();
+            src["code"] = raw_code.into();
+            src["unit"] = unit.into();
+            src["quantity"] = V::Null;
+            src["note"] = shorten(field("note"), 450).into();
+            if !has_total && (alone || name.is_empty()) {
+                self.note(src.clone());
+            }
+            self.sources.push(src);
+            return Ok(());
+        }
+        let mut fields: Fields = table
+            .cols
+            .iter()
+            .map(|(k, &i)| (k.to_owned(), cell(i).to_owned()))
+            .collect();
+        if unit.is_empty() && !table.unit_hint.is_empty() && !quantity.is_empty() {
+            fields.insert("unit".into(), table.unit_hint.clone());
+        }
+        self.item(src, fields, table.calendar)
+    }
     fn row(
         &mut self,
         table: &mut Sheet,
@@ -307,8 +469,8 @@ impl Doc {
         row: usize,
         page: Option<u32>,
     ) -> Result<()> {
-        if row > 25000 || values.len() > 2048 {
-            return Err("工作表或文本过大，请按专业拆分".into());
+        if values.len() > 2048 {
+            return Err("单行超过 2048 列，请核对表格或分隔符".into());
         }
         let nonempty: Vec<_> = values
             .iter()
@@ -318,28 +480,136 @@ impl Doc {
         if nonempty.is_empty() {
             return Ok(());
         }
+        if self.planning && sheet.contains("工程量清单说明") {
+            self.note(self.evidence(&nonempty.join(" ｜ "), sheet, row, page));
+            return Ok(());
+        }
         let mut map = HashMap::new();
+        let mut serial = None;
+        let mut priority = 0;
+        let mut quantity_ambiguous = false;
+        let mut price = false;
         for (c, v) in values.iter().enumerate() {
             let label = v
-                .split(['（', '(', '/'])
+                .split(|ch: char| {
+                    matches!(ch, '（' | '(' | '/')
+                        || self.planning && matches!(ch, '[' | '【' | '：' | ':')
+                })
                 .next()
                 .unwrap_or("")
                 .split_whitespace()
                 .collect::<String>()
                 .to_lowercase();
+            if self.planning {
+                price |= PRICE.is_match(v);
+                match label.as_str() {
+                    "序号" | "序" | "项次" | "序列号" | "清单序号" | "项目序号" | "分项序号"
+                    | "章节号" | "章号" => {
+                        serial = Some(c);
+                        continue;
+                    }
+                    "清单项目编码"
+                    | "分部分项工程编码"
+                    | "子目编码"
+                    | "子目编号"
+                    | "细目编码"
+                    | "细目号" => {
+                        map.insert("code".to_string(), c);
+                        continue;
+                    }
+                    "项目及名称"
+                    | "项目或费用名称"
+                    | "工程项目"
+                    | "分项工程名称"
+                    | "工程或费用项目名称"
+                    | "项次名称" => {
+                        map.insert("name".to_string(), c);
+                        priority = 3;
+                        continue;
+                    }
+                    "清单数量" | "招标工程量" | "合同工程量" | "设计工程量" | "工程量数量" =>
+                    {
+                        quantity_ambiguous |=
+                            map.insert("quantity".to_string(), c).is_some() || PRICE.is_match(v);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if let Some(k) = ALIASES.get(&label) {
+                if self.planning {
+                    if k == "name" {
+                        let rank = name_priority(&label);
+                        if rank <= priority {
+                            continue;
+                        }
+                        priority = rank;
+                    }
+                    if k == "quantity" {
+                        quantity_ambiguous |= map.contains_key(k) || PRICE.is_match(v);
+                    }
+                }
                 if label == "序号" && map.contains_key(k) {
                     continue;
                 }
                 map.insert(k.to_owned(), c);
             }
         }
-        if map.contains_key("name") && map.len() >= 2 {
+        if let Some(i) = serial {
+            // 旧计划表可能只用序号引用紧前工作，无独立编码列时保留该能力。
+            map.entry("code".into()).or_insert(i);
+        }
+        if self.planning
+            && !table.auxiliary
+            && table.cols.is_empty()
+            && (AUXILIARY.is_match(sheet)
+                || (sheet.is_empty() && AUXILIARY.is_match(&self.name))
+                || (nonempty.len() == 1 && AUXILIARY.is_match(nonempty[0])))
+        {
+            table.auxiliary = true;
+            self.warnings.insert(format!(
+                "{sheet} 疑似单价分析或汇总表，已保留作复核，不参与工程量累加。"
+            ));
+        }
+        let work_header = map.contains_key("name") && map.len() >= 2;
+        if self.planning && nonempty.len() >= 2 {
+            // 通用清单会合并非空单元格，施组工效另存原列位，防止空白列导致数量串位。
+            if crate::resource_input::header(&values) {
+                table.resource_table = true;
+                self.resource_rows
+                    .push(json!({"labels": values,"sheet":sheet,"row":row,"page":page}));
+            } else if work_header {
+                table.resource_table = false;
+            } else if table.resource_table {
+                let mut src = self.evidence(&nonempty.join(" ｜ "), sheet, row, page);
+                src["cells"] = json!(values);
+                self.resource_rows.push(src);
+            }
+        }
+        if work_header {
             table.calendar = map
                 .get("duration")
                 .is_some_and(|&i| values[i].contains("自然日") || values[i].contains("日历"));
+            if self.planning {
+                table.serial = serial;
+                table.price = price;
+                table.ambiguous = quantity_ambiguous;
+                table.unit_hint = map
+                    .get("quantity")
+                    .map(|&i| header_unit(&values[i]))
+                    .unwrap_or_default();
+                if quantity_ambiguous {
+                    self.warnings.insert(format!(
+                        "{sheet} 第{row}行工程量表头重复或含金额，明细仅保留待核，不自动计量。"
+                    ));
+                }
+            }
             table.cols = map;
             return Ok(());
+        }
+        if self.planning && !table.cols.is_empty() {
+            let src = self.evidence(&nonempty.join(" ｜ "), sheet, row, page);
+            return self.planning_row(table, &values, &nonempty, src);
         }
         if nonempty.iter().take(2).any(|s| SUM.is_match(s)) {
             self.skipped += 1;
@@ -373,6 +643,10 @@ impl Doc {
             return Ok(());
         }
         if table.cols.is_empty() {
+            if self.planning && table.auxiliary {
+                self.note(src);
+                return Ok(());
+            }
             return self.line(src);
         }
         let f: Fields = table
@@ -383,10 +657,6 @@ impl Doc {
         if f["name"].is_empty() || nonempty.len() == 1 {
             self.note(src);
             return Ok(());
-        }
-        let mut src = src;
-        if self.planning {
-            src["structured"] = true.into();
         }
         self.item(src, f, table.calendar)
     }
@@ -524,11 +794,13 @@ impl Doc {
             } else {
                 b','
             };
+            // CSV 解析器在 CRLF 的 CR 处先结束记录，下一条位置可能仍属于上一行。
+            let lines = decoded.replace("\r\n", "\n").replace('\r', "\n");
             let mut reader = csv::ReaderBuilder::new()
                 .delimiter(sep)
                 .has_headers(false)
                 .flexible(true)
-                .from_reader(decoded.as_bytes());
+                .from_reader(lines.as_bytes());
             for r in reader.records() {
                 let r = r.map_err(|_| "CSV 行格式无效")?;
                 let row = r.position().map_or(1, |p| p.line() as usize);
@@ -574,8 +846,16 @@ impl Doc {
             let s = pdf.extract_text(&[i]).unwrap_or_default();
             let scan =
                 s.chars().filter(|c| !c.is_whitespace()).count() < 4 || s.contains('\u{fffd}');
-            self.pages
-                .push(json!({"page":i,"mode":if scan{"扫描页"}else{"文字页"}}));
+            let mut page = json!({"page":i,"mode":if scan{"扫描页"}else{"文字页"}});
+            if self.planning {
+                // 保留换行与纯数字段，供招标工期和项目名称跨行核对。
+                page["raw"] = shorten(&s, 20_000).into();
+                if s.chars().nth(20_000).is_some() {
+                    self.warnings
+                        .insert(format!("第 {i} 页文字较长，跨行核对仅使用前 20000 字。"));
+                }
+            }
+            self.pages.push(page);
             if scan {
                 self.warnings
                     .insert(format!("第 {i} 页无可靠文字，需 OCR 或人工录入"));
@@ -611,7 +891,13 @@ impl Doc {
             self.warnings
                 .insert("没有可编排的明细，请核对表头或输入清单。".into());
         }
-        json!({"id":self.id,"name":self.name,"sources":self.sources,"notes":self.notes,"warnings":self.warnings,"pages":self.pages,"deadlines":self.deadlines,"skipped":self.skipped})
+        let mut doc = json!({"id":self.id,"name":self.name,"warnings":self.warnings,"pages":self.pages,"deadlines":self.deadlines,"skipped":self.skipped});
+        doc["sources"] = V::Array(self.sources);
+        doc["notes"] = V::Array(self.notes);
+        if !self.resource_rows.is_empty() {
+            doc["resourceRows"] = V::Array(self.resource_rows);
+        }
+        doc
     }
 }
 pub fn sample() -> Result<V> {
@@ -679,6 +965,108 @@ pub fn parse(v: V) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn planning_serial_quantity_and_context_are_independent() {
+        let csv = "序号,项目编码,项目名称,单位,数量,单价,合价,项目特征\n\
+            3,,临时工程,,,,,\n\
+            3.2,,支护工程,,,,,\n\
+            3.2.1,000000000001,钢板桩,t,\"1,120.30\",8,8962.4,\"规格甲\n分两批施工\"\n\
+            4.01,000000000002,围堰,m³,0,9,0,\n\
+            ,,附属工程,,,,,\n\
+            合    计,,,元,,,8962.4,\n\
+            序号,项目编码,项目名称,单位,数量,单价,合价,项目特征\n\
+            4.02,000000000003,回填,m³,,900,900,\n\
+            ,,,,,,,仅为补充特征\n";
+        let doc = material("合成清单.csv", csv.as_bytes()).unwrap();
+        let rows = doc["sources"].as_array().unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0]["boqNo"], "3");
+        assert!(rows[1]["quantity"].is_null());
+        assert_eq!(rows[2]["boqNo"], "3.2.1");
+        assert_eq!(rows[2]["code"], "000000000001");
+        assert_eq!(rows[2]["rawCode"], "000000000001");
+        assert_eq!(rows[2]["rawUnit"], "t");
+        assert_eq!(rows[2]["rawQuantity"], "1,120.30");
+        assert_eq!(rows[2]["quantity"], 1120.30);
+        assert_eq!(rows[2]["note"], "规格甲\n分两批施工");
+        assert_eq!(rows[3]["boqNo"], "4.01");
+        assert_eq!(rows[3]["quantity"], 0.);
+        assert_eq!(rows[3]["boqContext"], false);
+        assert_eq!(rows[4]["boqKind"], "heading");
+        assert_eq!(rows[5]["boqKind"], "total");
+        assert!(rows[6]["quantity"].is_null());
+        assert_eq!(rows[7]["boqKind"], "uncertain");
+        assert!(rows[4]["boqContext"] == true && rows[5]["boqContext"] == true);
+        assert_eq!(rows[6]["row"], 10);
+    }
+    #[test]
+    fn planning_headers_reset_and_exclude_price_analysis() {
+        let mut book = rust_xlsxwriter::Workbook::new();
+        for (tab, rows) in [
+            (
+                "清单",
+                vec![
+                    ["项目编码", "项目名称", "序号", "工程量（m³）", "单价"],
+                    ["000000000012", "土方开挖", "2.01", "300", "77"],
+                    ["序号", "项目编码", "项目名称", "单位", "工程量"],
+                    ["2.2.1", "000000000013", "开挖", "m³", "86.5"],
+                    ["2.2.2", "000000000014", "填筑", "90", "m³"],
+                ],
+            ),
+            (
+                "单价分析表",
+                vec![
+                    ["项目编码", "项目名称", "数量", "单位", "合价"],
+                    ["123456789012", "机械", "50", "台班", "5000"],
+                ],
+            ),
+            (
+                "进度安排",
+                vec![
+                    ["工作编号", "工序名称", "工期（工作日）", "紧前工作", "班组"],
+                    ["001", "施工准备", "2", "无", "甲"],
+                ],
+            ),
+        ] {
+            let w = book.add_worksheet();
+            w.set_name(tab).unwrap();
+            for (i, row) in rows.iter().enumerate() {
+                for (j, value) in row.iter().enumerate() {
+                    w.write_string(i as u32, j as u16, *value).unwrap();
+                }
+            }
+        }
+        let doc = material("合成.xlsx", &book.save_to_buffer().unwrap()).unwrap();
+        let rows = doc["sources"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0]["unit"], "m³");
+        assert_eq!(rows[0]["boqNo"], "2.01");
+        assert_eq!(rows[0]["quantity"], 300.);
+        assert_eq!(rows[1]["quantity"], 86.5);
+        assert_eq!(rows[2]["boqKind"], "uncertain");
+        assert!(rows[2]["quantity"].is_null());
+        assert_eq!(rows[3]["boqKind"], "auxiliary");
+        assert_eq!(rows[3]["boqNo"], "");
+        assert_eq!(rows[4]["duration"], 2.);
+        assert_eq!(rows[4]["boqContext"], false);
+        assert_eq!(rows[4]["code"], "001");
+    }
+    #[test]
+    fn planning_rejects_ambiguous_amount_columns() {
+        for (header, record) in [
+            ("序号,项目名称,单价,金额", "1,某工作,600,2000"),
+            (
+                "编码,项目名称,工程量（元）,单价",
+                "123456789012,某工作,5000,300",
+            ),
+            ("编号,项目名称,工程量,工程数量", "123456789012,某工作,2,3"),
+        ] {
+            let doc = material("合成.csv", format!("{header}\n{record}").as_bytes()).unwrap();
+            let r = &doc["sources"][0];
+            assert!(r["quantity"].is_null());
+            assert_eq!(r["boqContext"], true);
+        }
+    }
     #[test]
     fn sample_roundtrip() {
         let book = template().unwrap();

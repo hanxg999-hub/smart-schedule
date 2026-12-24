@@ -6,6 +6,9 @@ use crate::{
     *,
 };
 use eframe::egui::{self, Context, Key, ViewportCommand};
+#[path = "overview.rs"]
+mod overview;
+pub(crate) use overview::{ZoneDetail, ZoneFilter};
 use std::{
     sync::{
         Arc,
@@ -50,6 +53,7 @@ pub enum Reply {
     Model(V),
     Ai(Vec<ai::Row>, bool),
     Materials(Box<crate::materials::Draft>),
+    Boq(Box<crate::boq::Book>),
 }
 pub struct App {
     pub ctx: Context,
@@ -59,6 +63,7 @@ pub struct App {
     pub undo: Vec<Arc<State>>,
     pub redo: Vec<Arc<State>>,
     pub style: Style,
+    pub canvas: crate::canvas::Canvas,
     pub picker: picker::Picker,
     pub prefs: preferences::Preferences,
     pub updates: update::Updates,
@@ -66,8 +71,10 @@ pub struct App {
     pub selected: Option<usize>,
     pub filter: String,
     pub critical: bool,
-    pub group: String,
+    pub group: ZoneFilter,
     pub groups: Vec<String>,
+    pub zones: overview::ZoneOverview,
+    pub zone_detail: Option<Arc<ZoneDetail>>,
     pub rows: Vec<usize>,
     pub order: Vec<usize>,
     pub scroll: Option<f32>,
@@ -166,6 +173,7 @@ impl App {
             undo: vec![],
             redo: vec![],
             style: Style::default(),
+            canvas: Default::default(),
             picker: Default::default(),
             prefs,
             updates: Default::default(),
@@ -173,8 +181,10 @@ impl App {
             selected: None,
             filter: String::new(),
             critical: false,
-            group: String::new(),
+            group: ZoneFilter::default(),
             groups: vec![],
+            zones: Default::default(),
+            zone_detail: None,
             rows: vec![],
             order: vec![],
             scroll: None,
@@ -314,6 +324,10 @@ impl App {
                     self.docs.open(*data);
                     self.modal = Popup::Ai;
                 }
+                Ok(Reply::Boq(book)) => {
+                    self.docs.review(*book);
+                    self.modal = Popup::Ai;
+                }
                 Ok(Reply::Model(v)) => {
                     self.bill.model(v);
                     self.modal = Popup::Bill;
@@ -324,19 +338,24 @@ impl App {
     pub fn reindex(&mut self) {
         let mut groups = std::collections::BTreeSet::new();
         for r in &self.plan.data.rows {
-            let k = s(&r["group"]);
-            if !k.is_empty() {
-                groups.insert(k);
-            }
+            groups.insert(s(&r["group"]).trim());
+        }
+        // 纯明细工程不显示分区下拉，混合工程保留空分区入口。
+        if groups.len() == 1 && groups.contains("") {
+            groups.clear();
         }
         self.groups = groups.into_iter().map(str::to_owned).collect();
-        if !self.groups.contains(&self.group) {
+        if let ZoneFilter::One(name) = &self.group
+            && !self.groups.contains(name)
+        {
             self.group.clear()
         }
         self.refilter();
     }
     pub fn refilter(&mut self) {
         let find = self.filter.trim().to_lowercase();
+        self.zones = Default::default();
+        self.zone_detail = None;
         self.rows.clear();
         self.order.clear();
         self.order.resize(self.plan.len(), usize::MAX);
@@ -344,10 +363,13 @@ impl App {
             if self.critical && !self.plan.calc.times[i].critical() {
                 continue;
             }
-            if !self.group.is_empty() && t["group"] != self.group {
+            if let ZoneFilter::One(name) = &self.group
+                && s(&t["group"]).trim() != name
+            {
                 continue;
             }
             if !find.is_empty()
+                && !(s(&t["group"]).trim().is_empty() && "未分区".contains(&find))
                 && !["name", "wbs", "owner", "id", "group"]
                     .iter()
                     .any(|&k| s(&t[k]).to_lowercase().contains(&find))
@@ -357,9 +379,20 @@ impl App {
             self.order[i] = self.rows.len();
             self.rows.push(i);
         }
+        if self.zone_summary() {
+            self.selected = None;
+            self.canvas.source = None;
+        } else if self
+            .selected
+            .is_some_and(|i| self.order.get(i) == Some(&usize::MAX))
+        {
+            // 明细间可跨分区连线，隐藏紧前工作时仍保留已启动的连线。
+            self.selected = None;
+        }
     }
     pub fn reset(&mut self, p: Arc<Plan>, notes: Vec<String>) {
         self.plan = p;
+        self.canvas = Default::default();
         self.stamp = json!({});
         self.selected = None;
         self.undo.clear();
@@ -565,7 +598,7 @@ impl App {
         }
         self.redo.clear();
         let reindex = next.len() != self.plan.len()
-            || !self.group.is_empty()
+            || matches!(self.group, ZoneFilter::One(_))
             || !self.filter.is_empty()
             || self.critical
             || index.is_none_or(|i| {
@@ -574,12 +607,18 @@ impl App {
                     || self.plan.row(i)["group"] != next.row(i)["group"]
             });
         self.style.map_renamed(&self.plan, &next);
+        self.canvas.source = None;
         self.plan = next;
         self.selected = index;
+        self.zones = Default::default();
+        self.zone_detail = None;
         self.curves = None;
         self.graph_wait = false;
         if reindex {
             self.reindex()
+        }
+        if self.zone_summary() {
+            self.selected = None;
         }
         self.mark();
         self.modal = Popup::None;
@@ -597,8 +636,11 @@ impl App {
                         self.redo.push(self.plan.data.clone())
                     }
                     self.style.map_renamed(&self.plan, &p);
+                    self.selected = self
+                        .selected
+                        .and_then(|i| p.ids.get(s(&self.plan.row(i)["id"])).copied());
                     self.plan = p;
-                    self.selected = self.selected.filter(|&i| i < self.plan.len());
+                    self.canvas.source = None;
                     self.reindex();
                     self.curves = None;
                     self.graph_wait = false;
@@ -610,16 +652,30 @@ impl App {
         }
     }
     pub fn edit(&mut self, insert: bool) {
+        if !insert && self.zone_summary() {
+            self.open_focused_zone();
+            return;
+        }
         if !insert && self.selected.is_none() {
             self.message = "请先在图表中选择一道工作".into();
             return;
         }
         self.task = Task::new(&self.plan, self.selected, insert);
+        if insert && let ZoneFilter::One(name) = &self.group {
+            self.task.group = name.clone();
+        }
         self.modal = Popup::Editor;
     }
     pub fn set_view(&mut self, view: View) {
         if self.style.view != view {
+            self.canvas.source = None;
+            self.canvas.curve_zoom = 1.;
+            self.canvas.curve_offset = 0.;
+            self.canvas.focus_slope = true;
             self.style.view = view;
+            if self.zone_summary() && (self.selected.is_some() || self.canvas.list) {
+                self.group = ZoneFilter::Details;
+            }
             self.style.shift = 0.;
             self.style.zoom = 1.;
             self.curves = None;
@@ -633,6 +689,9 @@ impl App {
     }
     pub fn go(&mut self, j: usize) {
         if let Some(&i) = self.rows.get(j) {
+            if self.zone_summary() {
+                self.group = ZoneFilter::Details;
+            }
             self.selected = Some(i);
             self.scroll = Some(((j as f32 - 4.) * self.style.height).max(0.))
         }
@@ -679,25 +738,47 @@ impl App {
             } else if key(Key::Y) {
                 self.undo(true)
             } else if key(Key::F) {
+                if self.style.view.chart() {
+                    self.canvas.list = true;
+                    self.picker.open = false;
+                }
                 self.search_focus = true
+            } else if key(Key::I) {
+                self.err.clear();
+                self.modal = Popup::Ai;
+            } else if key(Key::B) {
+                self.set_view(View::Bars)
+            } else if key(Key::Num0) {
+                self.fit_canvas()
             }
             return;
         }
-        if key(Key::Insert) {
+        if key(Key::K) {
+            self.toggle_list()
+        } else if key(Key::Insert) {
             self.edit(true)
         } else if key(Key::Enter) || key(Key::F2) {
             self.edit(false)
-        } else if key(Key::Delete) && self.selected.is_some() {
+        } else if key(Key::Delete) && self.selected.is_some() && !self.zone_summary() {
             self.modal = Popup::Delete
         } else if key(Key::Escape) {
-            self.selected = None;
+            if self.canvas.source.take().is_none() {
+                self.selected = None;
+                self.zones.focus = None;
+            }
             self.err.clear()
         } else if key(Key::F1) {
             self.modal = Popup::Help
         } else if key(Key::ArrowDown) || key(Key::ArrowUp) || key(Key::End) || key(Key::Home) {
-            let curr = self.selected.map(|i| self.order[i]).unwrap_or(usize::MAX);
+            let summary = self.zone_summary();
+            let (curr, count) = if summary {
+                (self.zones.focus, self.zones.len())
+            } else {
+                (self.selected.map(|i| self.order[i]), self.rows.len())
+            };
+            let curr = curr.unwrap_or(usize::MAX);
             let j = if key(Key::End) {
-                self.rows.len().saturating_sub(1)
+                count.saturating_sub(1)
             } else if key(Key::Home) || curr == usize::MAX {
                 0
             } else if key(Key::ArrowDown) {
@@ -705,7 +786,12 @@ impl App {
             } else {
                 curr.saturating_sub(1)
             };
-            self.go(j);
+            if summary && j < count {
+                self.zones.focus = Some(j);
+                self.scroll = Some(((j as f32 - 4.) * self.style.height).max(0.));
+            } else if !summary {
+                self.go(j);
+            }
         } else {
             for (k, v) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
                 .into_iter()
@@ -838,13 +924,35 @@ mod tests {
             )
         }
     }
+    fn click(a: &mut App, label: &str) {
+        let ctx = a.ctx.clone();
+        let mut point = None;
+        for _ in 0..4 {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1460., 876.))),
+                ..Default::default()
+            };
+            for shape in ctx.run(raw, |c| a.render_frame(c)).shapes {
+                if let egui::epaint::Shape::Text(t) = shape.shape
+                    && t.galley.text() == label
+                {
+                    point = Some(t.visual_bounding_rect().center());
+                }
+            }
+        }
+        let p = point.unwrap_or_else(|| panic!("未显示 {label} {}", a.err));
+        for pressed in [None, Some(true), Some(false)] {
+            pointer(a, p.x, p.y, pressed);
+        }
+        idle(a);
+    }
     #[test]
     fn material_plan_five_views_and_storage() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = Context::default();
         c_ui::configure(&ctx);
         let mut a = App::with_context(
-            ctx.clone(),
+            ctx,
             dir.path().into(),
             dir.path().into(),
             Instant::now(),
@@ -853,29 +961,8 @@ mod tests {
             String::new(),
         );
         idle(&mut a);
-        let click = |a: &mut App, label: &str| {
-            let mut point = None;
-            for _ in 0..4 {
-                let raw = RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1460., 876.))),
-                    ..Default::default()
-                };
-                for shape in ctx.run(raw, |c| a.render_frame(c)).shapes {
-                    if let egui::epaint::Shape::Text(t) = shape.shape
-                        && t.galley.text() == label
-                    {
-                        point = Some(t.visual_bounding_rect().center());
-                    }
-                }
-            }
-            let p = point.unwrap_or_else(|| panic!("未显示 {label} {}", a.err));
-            for pressed in [None, Some(true), Some(false)] {
-                pointer(a, p.x, p.y, pressed);
-            }
-            idle(a);
-        };
         let original = a.plan.data.raw();
-        click(&mut a, "AI 生成计划");
+        click(&mut a, "AI 一键排布");
         click(&mut a, "查看三份资料示例");
         assert_eq!(a.plan.data.raw(), original);
         click(&mut a, "确认并新建工程");
@@ -1056,6 +1143,300 @@ mod tests {
         assert_eq!(count(&a), 0);
         assert!(a.curves.as_ref().unwrap().model["issues"][0].is_string());
     }
+    #[test]
+    fn canvas_links_calendar_and_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        c_ui::configure(&ctx);
+        let mut a = App::with_context(
+            ctx.clone(),
+            dir.path().into(),
+            dir.path().into(),
+            Instant::now(),
+            None,
+            None,
+            String::new(),
+        );
+        idle(&mut a);
+        let initial = json!({"version":2,"name":"施工段联动测试","start":"2026-10-16",
+        "calendar":{"weekends":true,"holidays":["2026-10-19"]},
+        "tasks":[
+            {"id":"B","name":"填筑","group":"东段","quantity":1200,"duration":2},
+            {"id":"A","name":"准备","duration":1},
+            {"id":"C","name":"开挖","group":"西段","duration":1}
+        ]});
+        a.reset(Plan::open(initial, true).unwrap().0, vec![]);
+        a.set_view(View::Net);
+        idle(&mut a);
+        let moved = a.plan.data.shift_workdays(&a.plan, 1, 1, false).unwrap();
+        a.apply(moved, Some(1)).unwrap();
+        assert_eq!(a.plan.row(1)["constraintStart"], "2026-10-20");
+        a.undo(false);
+        let longer = a.plan.data.shift_workdays(&a.plan, 1, 1, true).unwrap();
+        a.apply(longer, Some(1)).unwrap();
+        assert_eq!(a.plan.row(1)["duration"], 2);
+        assert_eq!(a.plan.calc.days[1].to_string(), "2026-10-20");
+        a.undo(false);
+
+        key(&mut a, Key::K, false);
+        assert!(a.canvas.list);
+        a.start_link(1);
+        a.pick_work(0, true);
+        assert_eq!(a.plan.calc.times[0].es, 1);
+        assert_eq!(a.plan.calc.duration, 3);
+        assert!(a.canvas.source.is_none());
+        let valid = a.plan.data.raw();
+        for (from, to) in [(1, 0), (0, 1), (0, 0)] {
+            a.start_link(from);
+            a.pick_work(to, false);
+            assert!(!a.err.is_empty());
+            assert_eq!(a.plan.data.raw(), valid);
+            key(&mut a, Key::Escape, false);
+            assert!(a.err.is_empty() && a.canvas.source.is_none());
+        }
+        a.locate(0);
+        a.tidy(false).unwrap();
+        assert_eq!(a.selected, Some(2));
+        assert_eq!(a.plan.row(2), &valid["tasks"][0]);
+        assert_eq!(a.plan.calc.times[2].es, 1);
+        key(&mut a, Key::Z, true);
+        assert_eq!(a.plan.data.raw(), valid);
+        assert_eq!(a.selected, Some(0));
+        key(&mut a, Key::Y, true);
+        assert_eq!(a.selected, Some(2));
+        for view in VIEWS {
+            a.set_view(view);
+            idle(&mut a);
+            assert_eq!(a.plan.row(a.selected.unwrap())["id"], "B");
+            assert_eq!(a.plan.calc.duration, 3);
+        }
+        a.set_view(View::Slope);
+        key(&mut a, Key::K, false);
+        assert!(!a.canvas.list);
+        a.canvas.zoom_curve(2., 0.5);
+        assert!(a.canvas.curve_offset > 0.);
+        key(&mut a, Key::Num0, true);
+        assert_eq!((a.canvas.curve_zoom, a.canvas.curve_offset), (1., 0.));
+        for phase in [None, Some(true), Some(false), Some(true), Some(false)] {
+            pointer(&mut a, 120., 295., phase);
+        }
+        assert!(a.modal == Popup::Editor);
+        assert_eq!(a.selected, Some(0));
+        key(&mut a, Key::Escape, false);
+        key(&mut a, Key::B, true);
+        assert_eq!(a.style.view, View::Bars);
+        a.style.zoom = 8.;
+        a.locate(2);
+        idle(&mut a);
+        assert!(a.style.shift > 0.);
+        a.locate(0);
+        idle(&mut a);
+        assert_eq!(a.style.shift, 0.);
+        key(&mut a, Key::I, true);
+        assert!(a.modal == Popup::Ai);
+        idle(&mut a);
+        let file = dir.path().join("拖放清单.csv");
+        std::fs::write(&file, "项目名称,单位,工程量\n填筑,m³,1200").unwrap();
+        let mut found = false;
+        let mut dropped = false;
+        for _ in 0..3 {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1460., 876.))),
+                ..Default::default()
+            };
+            for shape in ctx.run(raw, |c| a.render_frame(c)).shapes {
+                if let egui::epaint::Shape::Text(ref t) = shape.shape
+                    && !dropped
+                    && t.galley.text() == "工程量清单"
+                {
+                    dropped = true;
+                    let point = t.visual_bounding_rect().center();
+                    let drop_input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1460., 876.))),
+                        events: vec![Event::PointerMoved(point)],
+                        dropped_files: vec![egui::DroppedFile {
+                            path: Some(file.clone()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(drop_input, |c| a.render_frame(c));
+                } else if let egui::epaint::Shape::Text(t) = shape.shape
+                    && t.galley.text().contains("拖放清单.csv")
+                {
+                    found = true;
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        assert!(found);
+    }
+    #[test]
+    fn zone_summary_drills_down_without_editing_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        c_ui::configure(&ctx);
+        let mut a = App::with_context(
+            ctx,
+            dir.path().into(),
+            dir.path().into(),
+            Instant::now(),
+            None,
+            None,
+            String::new(),
+        );
+        idle(&mut a);
+        assert!(!a.zone_summary());
+        let raw = json!({"version":2,"name":"施工分区","start":"2026-12-01","tasks":[
+            {"id":"A","name":"土方","group":"东区","duration":5},
+            {"id":"B","name":"回填","group":"东区","duration":3},
+            {"id":"C","name":"道路","group":"西区","duration":4},
+            {"id":"D","name":"准备","duration":1}
+        ]});
+        a.reset(Plan::open(raw, true).unwrap().0, vec![]);
+        let original = a.plan.data.raw();
+        idle(&mut a);
+        assert!(a.zone_summary());
+        assert_eq!((a.visible_count, a.zones.len()), (3, 3));
+        click(&mut a, "全部分区");
+        click(&mut a, "全部明细");
+        assert_eq!(a.group, ZoneFilter::Details);
+        assert_eq!(a.visible_count, 4);
+        a.locate(2);
+        a.start_link(2);
+        click(&mut a, "全部明细");
+        click(&mut a, "全部分区");
+        assert!(a.zone_summary() && a.selected.is_none() && a.canvas.source.is_none());
+        key(&mut a, Key::ArrowDown, false);
+        key(&mut a, Key::Delete, false);
+        assert_eq!((a.zones.focus, a.selected), (Some(0), None));
+        assert!(a.modal == Popup::None);
+        key(&mut a, Key::Enter, false);
+        assert_eq!(a.group, ZoneFilter::One("东区".into()));
+        assert_eq!(a.rows, vec![0, 1]);
+        assert_eq!(a.selected, None);
+        a.edit(true);
+        assert_eq!(a.task.group, "东区");
+        key(&mut a, Key::Escape, false);
+        a.group.clear();
+        a.refilter();
+        a.filter = "回填".into();
+        a.refilter();
+        idle(&mut a);
+        assert_eq!(a.visible_count, 1);
+        let svg = dir.path().join("分区筛选.svg");
+        files::export(&a.plan, &a.style, &svg, "svg").unwrap();
+        let exported = std::fs::read_to_string(svg).unwrap();
+        for name in ["土方", "回填", "道路", "准备"] {
+            assert!(exported.contains(name));
+        }
+        a.filter.clear();
+        a.critical = true;
+        a.refilter();
+        idle(&mut a);
+        assert_eq!(a.visible_count, 1);
+        a.critical = false;
+        a.refilter();
+        idle(&mut a);
+        pointer(&mut a, 682., 316., Some(true));
+        pointer(&mut a, 782., 316., None);
+        pointer(&mut a, 782., 316., Some(false));
+        assert!(a.zone_summary());
+        for phase in [None, Some(true), Some(false)] {
+            pointer(&mut a, 120., 400., phase);
+        }
+        idle(&mut a);
+        assert_eq!(a.group, ZoneFilter::One(String::new()));
+        assert_eq!(a.rows, vec![3]);
+        assert!(a.modal == Popup::None && a.selected.is_none());
+        a.group.clear();
+        a.refilter();
+        a.set_view(View::Net);
+        idle(&mut a);
+        assert!(a.zone_summary());
+        assert_eq!(a.visible_count, 3);
+        a.set_view(View::Bars);
+        idle(&mut a);
+        assert!(a.zone_summary());
+        key(&mut a, Key::K, false);
+        assert_eq!(a.group, ZoneFilter::Details);
+        assert_eq!(a.rows, vec![0, 1, 2, 3]);
+        assert_eq!(a.plan.data.raw(), original);
+        assert!(a.undo.is_empty() && !a.dirty);
+        key(&mut a, Key::K, false);
+        a.group.clear();
+        a.refilter();
+        a.tidy(true).unwrap();
+        idle(&mut a);
+        assert_eq!(a.plan.row(0)["id"], "D");
+        assert_eq!((a.visible_count, a.plan.len()), (3, 4));
+        a.undo(false);
+        idle(&mut a);
+        assert_eq!(a.plan.data.raw(), original);
+        assert_eq!(a.visible_count, 3);
+    }
+    #[test]
+    fn network_zone_toggle_and_cross_zone_link_keeps_real_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        c_ui::configure(&ctx);
+        let mut a = App::with_context(
+            ctx,
+            dir.path().into(),
+            dir.path().into(),
+            Instant::now(),
+            None,
+            None,
+            String::new(),
+        );
+        idle(&mut a);
+        let raw = json!({"version":2,"name":"接口切换","calendar":{"weekends":false,"holidays":[]},"start":"2027-01-01","tasks":[
+            {"id":"A","name":"清表","group":"东区","duration":10},
+            {"id":"B","name":"回填","group":"西区","duration":4,"predecessors":[{"id":"A"}]},
+            {"id":"C","name":"压实","group":"西区","duration":1,"predecessors":[{"id":"B"}]},
+            {"id":"D","name":"验收","group":"东区","duration":0,"predecessors":[{"id":"C"}]}
+        ]});
+        a.reset(Plan::open(raw, true).unwrap().0, vec![]);
+        let original = a.plan.data.raw();
+        a.set_view(View::Net);
+        idle(&mut a);
+        assert!(a.zone_summary());
+        assert_eq!(a.visible_count, 2);
+        key(&mut a, Key::ArrowDown, false);
+        key(&mut a, Key::Delete, false);
+        assert!(a.modal == Popup::None && a.selected.is_none());
+        for phase in [None, Some(true), Some(false)] {
+            pointer(&mut a, 120., 357., phase);
+        }
+        idle(&mut a);
+        assert_eq!(a.rows, [1, 2]);
+        assert_eq!(a.visible_count, 2);
+        assert_eq!(a.group, ZoneFilter::One("西区".into()));
+        let details = a.zone_detail.as_ref().unwrap();
+        assert_eq!(details.window(false), (10, 15));
+        assert_eq!(details.cross_count, 2);
+        assert_eq!(details.graph.ends, a.plan.graph().unwrap().ends);
+        click(&mut a, "普通");
+        assert!(a.style.ranked);
+        click(&mut a, "时标");
+        assert!(!a.style.ranked);
+        a.set_view(View::Bars);
+        assert_eq!(a.rows, [1, 2]);
+        a.set_view(View::Net);
+        a.group = ZoneFilter::Details;
+        a.refilter();
+        idle(&mut a);
+        assert_eq!(a.visible_count, 4);
+        a.start_link(0);
+        click(&mut a, "全部明细");
+        click(&mut a, "全部分区");
+        assert!(a.zone_summary() && a.selected.is_none() && a.canvas.source.is_none());
+        assert_eq!(a.plan.data.raw(), original);
+        assert!(!a.dirty && a.undo.is_empty());
+    }
+
     #[test]
     fn controls_and_recovery() {
         let dir = tempfile::tempdir().unwrap();

@@ -219,8 +219,14 @@ impl Task {
             field(ui, "note", &mut self.fields[6], 570., "");
         });
         if !self.insert {
-            if let Some(refs)=p.row(self.index)["source"]["references"].as_array() && !refs.is_empty(){
-                ui.collapsing("查看编排原文",|ui|{for v in refs{ui.label(s(v));}});
+            if let Some(refs) = p.row(self.index)["source"]["references"].as_array()
+                && !refs.is_empty()
+            {
+                ui.collapsing("查看编排原文", |ui| {
+                    for v in refs {
+                        ui.label(s(v));
+                    }
+                });
             }
             let z = p.calc.times[self.index];
             let s = &p.calc.days;
@@ -613,7 +619,7 @@ impl App {
                         heading(ui,"智能进度计划",concat!("原生桌面版   ",env!("CARGO_PKG_VERSION")));
                         ui.label("斜率图可自动生成、输入数量或勾选工序。勾选实时更新，红字为关键工作。");
                         ui.label("右上角设置可调整界面、自动保存、图幅、输出目录和软件更新。");
-                        for t in ["Ctrl + N 新建    Ctrl + O 打开    Ctrl + S 保存    Ctrl + Shift + S 另存","Ctrl + E 导出    Ctrl + Z 撤销    Ctrl + Y 重做    Ctrl + F 筛选","拖动横道条调整最早开工，拖动右端调整工期，仍受日历和依赖约束。","按 1 至 5 切换视图，双击工作编辑，右键可插入、移动或删除。","Insert 新增    F2 编辑    Delete 删除    ↑ ↓ 选择    Esc 取消","点击缩放百分比还原图宽，底部滑条或 Shift + 滚轮横移。","双代号图以编号识别事件。含搭接或时距时按扩展事件图核读。","工程文件保存在程序旁的工程文件目录。导入文件作为新副本处理。"]{ui.label(t);}
+                        for t in ["Ctrl + N 新建    Ctrl + O 打开    Ctrl + S 保存    Ctrl + Shift + S 另存","Ctrl + E 导出    Ctrl + Z 撤销    Ctrl + Y 重做    Ctrl + F 筛选","拖动横道条调整最早开工，拖动右端调整工期，仍受日历和依赖约束。","按 1 至 5 切换视图，双击工作编辑，右键可插入、移动或删除。","Insert 新增    F2 编辑    Delete 删除    ↑ ↓ 选择    Esc 取消","Ctrl + I 一键排布    K 工作清单    Ctrl + B 横道图    Ctrl + 0 适应窗口","Ctrl + 滚轮缩放时间轴，Alt + 滚轮调行高，Shift + 滚轮横移。","清单中选紧前工作，点「连至…」再点紧后工作，Esc 取消。","双代号图以编号识别事件。含搭接或时距时按扩展事件图核读。","工程文件保存在程序旁的工程文件目录。导入文件作为新副本处理。"]{ui.label(t);}
                         line(ui,&self.render,13.,TEAL);ui.label(format!("当前屏幕绘制 {} 行，上一帧界面构建 {:.2} ms",self.visible_count,self.frame_ms));
                         if !self.notes.is_empty()&&ui.button("查看工程核对信息").clicked(){self.modal=Popup::Info}
                     }

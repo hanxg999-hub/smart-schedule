@@ -168,6 +168,21 @@ impl State {
         } else {
             let old = &self.rows[index];
             if old["id"] != row["id"] {
+                if next.head["planningControls"].is_array() {
+                    let head = Arc::make_mut(&mut next.head);
+                    for c in head["planningControls"].as_array_mut().unwrap() {
+                        if c["gate"] == old["id"] {
+                            c["gate"] = row["id"].clone()
+                        }
+                        for key in ["before", "after"] {
+                            if let Some(ids) = c[key].as_array_mut() {
+                                for id in ids.iter_mut().filter(|id| **id == old["id"]) {
+                                    *id = row["id"].clone()
+                                }
+                            }
+                        }
+                    }
+                }
                 for t in &mut next.rows {
                     if t["predecessors"]
                         .as_array()
@@ -196,6 +211,30 @@ impl State {
     pub fn rebuild(&mut self) -> Result<()> {
         self.graph = Arc::new(Topology::build(&self.head, &self.rows)?);
         Ok(())
+    }
+    pub fn shift_workdays(&self, p: &Plan, i: usize, delta: i64, resize: bool) -> Result<Self> {
+        if resize {
+            let mut row = p.row(i).clone();
+            row["duration"] = (self.durations[i] + delta).max(1).into();
+            return self.change(i, row, false);
+        }
+        let es = p.calc.times[i].es;
+        let target = (es + delta).max(0) as usize;
+        let calendar = lantu::cpm::Calendar::new(&self.head["calendar"], p.start())?;
+        let last = target.min(p.calc.days.len() - 1);
+        let mut date = p.calc.days[last];
+        for _ in last..target {
+            loop {
+                date = date
+                    .succ_opt()
+                    .filter(|d| d.year() <= 9999)
+                    .ok_or("已超出支持日期")?;
+                if calendar.works(date) {
+                    break;
+                }
+            }
+        }
+        self.shifted(p, i, (date - p.calc.days[es as usize]).num_days(), false)
     }
     pub fn shifted(&self, p: &Plan, i: usize, delta: i64, resize: bool) -> Result<Self> {
         let z = p.calc.times[i];
@@ -254,6 +293,24 @@ impl State {
         n.rebuild()?;
         Ok(n)
     }
+    // 排版只重排整行，所有引用仍使用原工作编号。
+    pub fn arranged(&self, order: &[usize]) -> Result<Self> {
+        let mut n = self.clone();
+        let mut seen = vec![false; self.rows.len()];
+        if order.len() != seen.len() {
+            return Err("工作数量已变化，请刷新排布".into());
+        }
+        for (i, &old) in order.iter().enumerate() {
+            if old >= seen.len() || std::mem::replace(&mut seen[old], true) {
+                return Err("工作排序无效".into());
+            }
+            n.rows[i] = self.rows[old].clone();
+            n.durations[i] = self.durations[old];
+            n.completion[i] = self.completion[old];
+        }
+        n.rebuild()?;
+        Ok(n)
+    }
     pub fn moved(&self, i: usize, j: usize) -> Result<Self> {
         if j >= self.rows.len() {
             return Err("已经到达边界".into());
@@ -288,6 +345,7 @@ pub struct Plan {
     pub calc: Schedule,
     pub progress: f64,
     pub active_tasks: usize,
+    pub control_warnings: Vec<String>,
     pub months: Vec<Month>,
     pub network: Arc<OnceLock<std::result::Result<Graph, String>>>,
     pub ids: Arc<HashMap<String, usize>>,
@@ -353,7 +411,8 @@ impl Plan {
             })
             .map(|p| p.network.clone())
             .unwrap_or_default();
-        Ok(Arc::new(Self {
+        let mut plan = Self {
+            control_warnings: vec![],
             active_tasks: data.durations.iter().filter(|&&d| d > 0).count(),
             data,
             calc,
@@ -361,7 +420,11 @@ impl Plan {
             progress,
             months,
             network,
-        }))
+        };
+        plan.control_warnings = crate::gates::live_warnings(&plan);
+        plan.control_warnings
+            .extend(crate::leveling::warnings(&plan));
+        Ok(Arc::new(plan))
     }
     pub fn len(&self) -> usize {
         self.data.rows.len()

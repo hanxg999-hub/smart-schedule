@@ -116,7 +116,7 @@ impl Config {
             folder: PathBuf::from(v["folder"].as_str().unwrap_or_default()),
             online: v["checkUpdates"] == true,
             channel: update::Channel {
-                mode: number(&v["updateMode"],0,3,0) as usize,
+                mode: number(&v["updateMode"], 0, 3, 0) as usize,
                 folder: PathBuf::from(v["updateFolder"].as_str().unwrap_or_default()),
             },
             print: Print {
