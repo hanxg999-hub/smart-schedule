@@ -39,7 +39,7 @@ def launch(exe,folder,args,observe=False):
     return d
 def check_extra(folder,pages,tasks):
     """按实际输入工程独立核对分区网络。工效回算只使用验收内置的道路清单。"""
-    assert [p['stage'] for p in pages]==list(range(40))
+    assert [p['stage'] for p in pages]==list(range(50))
     assert all(p['view']=='网络计划图' for p in pages[30:34])
     overview,detail,ranked,full=[p['network'] for p in pages[30:34]]
     groups=[(r.get('group') or '').strip() for r in tasks]
@@ -63,7 +63,7 @@ def check_extra(folder,pages,tasks):
         zone=[r for r,g in zip(tasks,groups) if g==selected]
         assert detail['days']==[min(r['es'] for r in zone),max(r['ef'] for r in zone)]
     assert all((p['duration'],p['finish'],p['task_count'])==
-               (pages[0]['duration'],pages[0]['finish'],len(tasks)) for p in pages[30:])
+               (pages[0]['duration'],pages[0]['finish'],len(tasks)) for p in pages[30:40]+pages[44:])
     assert [p['estimate'] for p in pages[34:37]]==[
         dict(preview=True,resources=opened,results=results)
         for opened,results in [(False,False),(True,False),(True,True)]]
@@ -109,8 +109,75 @@ def check_extra(folder,pages,tasks):
         assert sorted(t['duration'] for t in plan['tasks'])==[4,5]
         assert all(t['dailyCapacity']==160 for t in plan['tasks'])
         assert all(sum(r['demand'] for r in t['resources'] if r['kind']=='人员')==6 for t in plan['tasks'])
-    return dict(zones=overview['zones'],tasks=detail['matches'],interfaces=cross,
+    resources=check_resources_and_tree(folder,pages,tasks)
+    return dict(zones=overview['zones'],tasks=detail['matches'],interfaces=cross,resources=resources,
                 estimated=len(measured),peaks=leveled['peaks'],blocked=blocked['issues'])
+
+def check_resources_and_tree(folder,pages,tasks):
+    assert [p['appearance'] for p in pages[47:50]]==[
+        dict(update=True,reduced=False,offer=False),dict(update=False,reduced=True,offer=False),
+        dict(update=False,reduced=False,offer=True)]
+    assert len({digest(folder/f'{i:02d}.png') for i in range(46,50)})==4
+    for i in range(40,50):
+        with Image.open(folder/f'{i:02d}.png') as shot:
+            shot.verify()
+    assert all(p['view']=='资源计划' for p in pages[40:44])
+    assert len({digest(folder/f'{i:02d}.png') for i in range(40,44)})==4
+    aggregate,single,table,transfer=[p['resources'] for p in pages[40:44]]
+    assert not aggregate['table'] and not single['table']
+    assert aggregate['matches']>=single['matches']>0 and aggregate['areas']>0
+    assert single['kind']=='机械' and single['name']
+    assert table['table'] and table['name']==single['name'] and table['shown']==single['matches']
+    assert transfer['table'] and transfer['action']=='转场'
+    sample=pages[40]['sample']
+    if sample:
+        source=read_json(folder/'资源调度样例_时标.json')['tasks']
+        assert single['机械']['cap']==3 and single['机械']['peak']==3
+        assert transfer['shown']>0 and aggregate['areas']==5
+    else:
+        source=tasks
+    def normalize(name):
+        return ''.join(name.split()).replace('＃','#').lower()
+    def validate_demand(data,kind,name=''):
+        total=0
+        change=[0]*(data['days']+1)
+        for t in source:
+            n=sum(r['demand'] for r in t.get('resources',[]) if r['kind']==kind and
+                r.get('name','').strip() and (not name or normalize(r['name'])==normalize(name)))
+            total+=n*t['duration']
+            if 'es' in t and 'ef' in t:
+                change[t['es']]+=n
+                change[t['ef']]-=n
+        assert total==data[kind]['total'],(kind,name,total,data[kind])
+        if all('es' in t and 'ef' in t for t in source):
+            for i in range(1,len(change)):
+                change[i]+=change[i-1]
+            assert (max(change),change.index(max(change)))==(data[kind]['peak'],data[kind]['day'])
+    for kind in ['人员','机械','班组']:
+        validate_demand(aggregate,kind)
+    validate_demand(single,'机械',single['name'])
+    assert all(p['view']=='施工横道图' for p in pages[44:47])
+    opened,partial,closed=[p['hierarchy'] for p in pages[44:47]]
+    if opened is not None:
+        paths=[]
+        for t in tasks:
+            src=t.get('source') or {}
+            group=(t.get('group') or '').strip()
+            area=(src.get('siteArea') or '').strip()
+            building=(src.get('siteBuilding') or '').strip()
+            if not area and not building and ' / ' in group:
+                area,building=(v.strip() for v in group.split(' / ',1))
+            area=area or group
+            paths.append((area,'' if area==building else building))
+        areas={a for a,b in paths}
+        nodes=len(areas)+len({(a,b) for a,b in paths if b})
+        assert opened==[nodes+len(tasks),nodes,len(tasks)]
+        assert closed==[len(areas),0,0]
+        assert closed[0]<=partial[0]<opened[0] and partial[1]<nodes and partial[2]<len(tasks)
+    else:
+        assert partial is None and closed is None
+    return dict(sample=sample,workdays=aggregate['days'],people=aggregate['人员'],machines=aggregate['机械'],
+                selected=single['name'],transfers=transfer['shown'],tree=[opened,partial,closed])
 
 def window(exe,out,project):
     synthetic=out/'万项压力.json'
@@ -138,7 +205,7 @@ def window(exe,out,project):
         assert all(t['constraintStart']=='2027-02-15' for t in boq['tasks'][1:4])
         assert sum(len(t['source']['boqRows']) for t in boq['tasks'] if not t['id'].startswith("J"))==8
         assert boq['deadline']=='2027-04-30' and all(t['duration']>1 for t in boq['tasks'] if not t['id'].startswith("J"))
-        assert all(r['duration']==pages[0]['duration'] for r in pages[19:])
+        assert all(r['duration']==pages[0]['duration'] for r in pages[19:40]+pages[44:])
         count=10000 if label=='万项' else 232
         assert pages[2]['slope']==dict(group='task',mode='auto',available=count,lines=100 if label=='万项' else 16)
         # 验收工程第一项 P01 有 12 天总时差。万项压力工程为串行，首项无时差。
@@ -188,7 +255,19 @@ def validate(exe,out,project):
     assert len(summary)==5
     x=destination/'施工横道图.xlsx'
     form=openpyxl.load_workbook(x);val=openpyxl.load_workbook(x,data_only=True)
-    assert len(val.sheetnames)==5
+    assert len(val.sheetnames)==7 and {'区域单体工作面','分级进度计划'}<=set(val.sheetnames)
+    outline=val['分级进度计划']
+    assert not outline.sheet_properties.outlinePr.summaryBelow
+    actual={}
+    for i in range(3,outline.max_row+1):
+        kind=outline.cell(i,2).value
+        if kind in ('工作','里程碑'):
+            assert outline.row_dimensions[i].outlineLevel in (1,2)
+            actual[outline.cell(i,3).value]=(outline.cell(i,1).value,outline.cell(i,5).value)
+        else:
+            assert kind in ('施工区域','施工单体')
+            assert outline.row_dimensions[i].outlineLevel==int(kind=='施工单体')
+    assert actual=={str(r['id']):(r['name'],r['duration']) for r in tasks}
     diff=val['分期工作日'];base=val['计划表']
     for i,r in enumerate(tasks):
         n=i+2;d=r['duration']
