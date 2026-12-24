@@ -102,7 +102,7 @@ impl Config {
             "folder":self.folder.to_string_lossy(),"checkUpdates":self.online,
             "reduceTransparency":self.reduce_transparency, "periodicUpdates":self.periodic,
             "updateNotice":self.notify, "updateChoice":self.update_choice,
-            "updateMode":self.channel.mode,"updateFolder":self.channel.folder.to_string_lossy(),
+            "updatePolicy":2, "standbyUrl": self.channel.standby, "updateMode":self.channel.mode,"updateFolder":self.channel.folder.to_string_lossy(),
             "print":{"paper":p.paper,"padding":p.padding,"rows":p.rows,"lines":p.lines,"pixels":p.pixels,"notes":p.notes}})
     }
     fn decode(v: &V) -> Self {
@@ -130,7 +130,16 @@ impl Config {
             notify: v["updateNotice"] != false,
             update_choice: v["updateChoice"] == true,
             channel: update::Channel {
-                mode: number(&v["updateMode"], 0, 3, 0) as usize,
+                // 旧版 0 是自动切换的出厂值，新版明确保存的 GitHub 优先才继续取 0。
+                mode: match number(&v["updateMode"], 0, 3, 1) {
+                    0 if v["updatePolicy"] != 2 => 1,
+                    n => n as usize,
+                },
+                standby: v["standbyUrl"]
+                    .as_str()
+                    .filter(|s| update::valid_base(s))
+                    .unwrap_or_default()
+                    .to_owned(),
                 folder: PathBuf::from(v["updateFolder"].as_str().unwrap_or_default()),
             },
             print: Print {
@@ -201,6 +210,11 @@ impl Preferences {
         Ok(())
     }
     fn save(&mut self) -> Result<()> {
+        self.edit.channel.standby = self.edit.channel.standby.trim().to_owned();
+        if !self.edit.channel.standby.is_empty() && !update::valid_base(&self.edit.channel.standby)
+        {
+            return Err("请填写不含账号、参数的 HTTPS 备用目录，或留空。".into());
+        }
         if !self.edit.folder.as_os_str().is_empty() && !self.edit.folder.is_dir() {
             return Err("默认输出目录不可用，请重新选择或清除。".into());
         }
@@ -520,6 +534,25 @@ impl App {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn domestic_channel_migration() {
+        for (v, expected) in [
+            (json!({}), 1),
+            (json!({"updateMode":0}), 1),
+            (json!({"updateMode":0,"updatePolicy":2}), 0),
+            (json!({"updateMode":2}), 2),
+            (json!({"updateMode":3}), 3),
+        ] {
+            let cfg = Config::decode(&v);
+            assert_eq!(cfg.channel.mode, expected);
+            assert_eq!(Config::decode(&cfg.encode()).channel, cfg.channel);
+        }
+        let cfg = Config::decode(&json!({"standbyUrl":"https://example.com/update"}));
+        assert_eq!(
+            Config::decode(&cfg.encode()).channel.standby,
+            "https://example.com/update"
+        );
+    }
     use super::*;
     #[test]
     fn update_opt_in_preserves_offline_preferences_and_unknown_fields() {

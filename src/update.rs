@@ -35,17 +35,52 @@ fn version(v: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(triple)
 }
 const MANIFEST: &str = "SmartSchedule-update.json";
-pub const MODES: [&str; 4] = ["自动切换", "国内优先", "仅 GitHub", "单位共享目录"];
-#[derive(Clone, Default, Debug, PartialEq)]
+#[path = "transfer.rs"]
+mod transfer;
+pub const MODES: [&str; 4] = ["GitHub 优先", "国内优先", "仅 GitHub", "单位共享目录"];
+#[derive(Clone, Debug, PartialEq)]
 pub struct Channel {
     pub mode: usize,
     pub folder: PathBuf,
+    pub standby: String,
+}
+impl Default for Channel {
+    fn default() -> Self {
+        Self {
+            mode: 1,
+            folder: PathBuf::new(),
+            standby: String::new(),
+        }
+    }
+}
+// 备用地址只接受不带认证信息、参数或片段的 HTTPS 目录。文件名始终由本机确定。
+pub fn valid_base(s: &str) -> bool {
+    let Some(base) = s.strip_prefix("https://") else {
+        return false;
+    };
+    let host = base.split('/').next().unwrap_or_default();
+    base.len() <= 512
+        && host.contains('.')
+        && host.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && base.split('/').all(|part| !matches!(part, "." | ".."))
+        && base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"./_-~".contains(&b))
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Source {
     Github,
     Mirror,
+    Alternate,
+    Independent,
     Secondary,
+    Standby(String),
     Folder(PathBuf),
 }
 impl Source {
@@ -53,41 +88,61 @@ impl Source {
         match self {
             Self::Github => "GitHub",
             Self::Mirror => "gh-proxy.com",
+            Self::Alternate => "gh-proxy.org",
+            Self::Independent => "github.boringhex.top",
             Self::Secondary => "ghproxy.net",
+            Self::Standby(_) => "自设 HTTPS 备用源",
             Self::Folder(_) => "单位共享目录",
         }
     }
-    fn read(&self, version: Option<&str>, limit: u64) -> Result<NamedTempFile> {
+    fn url(&self, version: Option<&str>) -> Result<String> {
         let name = version
             .map(|v| format!("SmartSchedule-v{v}-update.zip"))
             .unwrap_or_else(|| MANIFEST.to_owned());
+        let prefix = match self {
+            Self::Standby(base) if valid_base(base) => {
+                return Ok(format!("{}/{name}", base.trim_end_matches('/')));
+            }
+            Self::Mirror => "https://gh-proxy.com/",
+            Self::Alternate => "https://gh-proxy.org/",
+            Self::Independent => "https://github.boringhex.top/",
+            Self::Secondary => "https://ghproxy.net/",
+            Self::Github => "",
+            _ => return Err("备用更新地址无效。".into()),
+        };
+        let route = version
+            .map(|v| format!("download/v{v}"))
+            .unwrap_or_else(|| "latest/download".into());
+        Ok(format!(
+            "{prefix}https://github.com/{REPO}/releases/{route}/{name}"
+        ))
+    }
+    fn shared(&self, name: &str, limit: u64) -> Result<NamedTempFile> {
+        let Self::Folder(path) = self else {
+            return Err("未选择共享目录。".into());
+        };
+        if !path.is_absolute() {
+            return Err("请先选择单位共享目录。".into());
+        }
+        let src = fs::File::open(path.join(name))?;
         let mut file = NamedTempFile::new()?;
-        if let Self::Folder(path) = self {
-            if !path.is_absolute() {
-                return Err("请先选择单位共享目录。".into());
-            }
-            let src = fs::File::open(path.join(name))?;
-            if !src.metadata()?.is_file()
-                || io::copy(&mut src.take(limit + 1), file.as_file_mut())? > limit
-            {
-                return Err("共享文件无效或超出大小限制。".into());
-            }
-        } else {
-            let route = version
-                .map(|v| format!("download/v{v}"))
-                .unwrap_or_else(|| "latest/download".into());
-            let prefix = match self {
-                Self::Mirror => "https://gh-proxy.com/",
-                Self::Secondary => "https://ghproxy.net/",
-                _ => "",
-            };
-            let url = format!("{prefix}https://github.com/{REPO}/releases/{route}/{name}");
-            fetch(
-                &url,
-                file.path(),
-                limit,
-                if version.is_some() { 180 } else { 25 },
-            )?;
+        if !src.metadata()?.is_file()
+            || io::copy(&mut src.take(limit + 1), file.as_file_mut())? > limit
+        {
+            return Err("共享文件无效或超出大小限制。".into());
+        }
+        Ok(file)
+    }
+    fn manifest(&self) -> Result<NamedTempFile> {
+        if matches!(self, Self::Folder(_)) {
+            return self.shared(MANIFEST, 16384);
+        }
+        let file = NamedTempFile::new()?;
+        let mut cmd = transfer::curl(16384, 10)?;
+        cmd.arg("--output").arg(file.path()).arg(self.url(None)?);
+        plugins::execute(&mut cmd, 13, "清单请求超时或线路不可用。")?;
+        if file.as_file().metadata()?.len() > 16384 {
+            return Err("清单超出大小限制。".into());
         }
         Ok(file)
     }
@@ -95,12 +150,21 @@ impl Source {
 impl Channel {
     fn sources(&self) -> Vec<Source> {
         use Source::*;
-        match self.mode {
-            1 => vec![Mirror, Secondary, Github],
-            2 => vec![Github],
-            3 => vec![Folder(self.folder.clone())],
-            _ => vec![Github, Mirror, Secondary],
+        if self.mode == 2 {
+            return vec![Github];
         }
+        if self.mode == 3 {
+            return vec![Folder(self.folder.clone())];
+        }
+        let mut paths = vec![Mirror, Alternate, Independent, Secondary, Github];
+        let base = self.standby.trim();
+        if valid_base(base) {
+            paths.insert(1, Standby(base.to_owned()));
+        }
+        if self.mode == 0 {
+            paths.rotate_right(1)
+        }
+        paths
     }
 }
 #[cfg(windows)]
@@ -180,53 +244,12 @@ fn parse(v: &V, local: &str) -> Result<Option<Release>> {
         digest: hash.to_ascii_lowercase(),
     }))
 }
-fn fetch(url: &str, file: &Path, limit: u64, seconds: u64) -> Result<()> {
-    let exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?)
-        .join("System32")
-        .join("curl.exe");
-    if !exe.is_file() || !exe.is_absolute() {
-        return Err("缺少 Windows 自带的 curl.exe，无法在线更新。".into());
-    }
-    let mut cmd = Command::new(exe);
-    cmd.args([
-        "-q",
-        "--fail",
-        "--silent",
-        "--location",
-        "--max-redirs",
-        "4",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--connect-timeout",
-        "12",
-        "--max-time",
-        &seconds.to_string(),
-        "--max-filesize",
-        &limit.to_string(),
-        "--user-agent",
-        &format!("SmartSchedule/{VERSION}"),
-        "--output",
-    ])
-    .arg(file)
-    .arg(url);
-    plugins::execute(
-        &mut cmd,
-        seconds + 3,
-        "GitHub 暂时不可用，请检查网络后重试。",
-    )?;
-    if fs::metadata(file)?.len() > limit {
-        return Err("下载内容过大。".into());
-    }
-    Ok(())
-}
 fn latest(local: &str, sources: &[Source]) -> Result<State> {
     let mut failures = vec![];
     let mut current = None;
     for src in sources {
         let res = src
-            .read(None, 16384)
+            .manifest()
             .and_then(|f| storage::read_json(f.path()))
             .and_then(|v| parse(&v, local));
         match res {
@@ -236,7 +259,7 @@ fn latest(local: &str, sources: &[Source]) -> Result<State> {
                 return Ok(State::Ready(r, order));
             }
             // 备用线路可能存在缓存。能访问官方时优先以官方结果为准。
-            Ok(None) if matches!(src, Source::Mirror | Source::Secondary) => {
+            Ok(None) if !matches!(src, Source::Github | Source::Folder(_)) => {
                 current = Some(State::Latest(src.label()));
                 if sources.contains(&Source::Github) && sources.first() == Some(&Source::Github) {
                     break;
@@ -247,19 +270,6 @@ fn latest(local: &str, sources: &[Source]) -> Result<State> {
         }
     }
     current.ok_or_else(|| format!("检查失败，可切换更新通道重试。{}", failures.join(" / ")).into())
-}
-fn download(release: &Release, sources: &[Source], dir: &Path) -> Result<NamedTempFile> {
-    let mut reason = String::new();
-    for src in sources {
-        let result = src
-            .read(Some(&release.version), release.bytes)
-            .and_then(|mut file| extract(release, file.as_file_mut(), dir));
-        match result {
-            Ok(exe) => return Ok(exe),
-            Err(e) => reason = e.1,
-        }
-    }
-    Err(format!("未能取得可信的更新包，原程序未更改。{reason}").into())
 }
 fn extract(release: &Release, file: &mut fs::File, dir: &Path) -> Result<NamedTempFile> {
     let mut hash = Sha256::new();
@@ -315,12 +325,21 @@ fn replace(path: &Path, staged: NamedTempFile) -> Result<PathBuf> {
     }
     Ok(old)
 }
-fn install(release: &Release, sources: &[Source]) -> Result<PathBuf> {
+fn install(
+    release: &Release,
+    sources: &[Source],
+    progress: &transfer::Progress,
+) -> Result<PathBuf> {
     if version(&release.version) <= version(VERSION) {
         return Err("只允许安装较新的正式版本。".into());
     }
     let path = std::env::current_exe()?;
-    let staged = download(release, sources, path.parent().ok_or("程序目录无效")?)?;
+    let staged = transfer::download(
+        release,
+        sources,
+        path.parent().ok_or("程序目录无效")?,
+        progress,
+    )?;
     replace(&path, staged)
 }
 
@@ -400,6 +419,7 @@ impl Reminder {
 
 #[derive(Default)]
 pub struct Updates {
+    progress: transfer::Progress,
     state: State,
     rx: Option<Receiver<State>>,
     channel: Channel,
@@ -571,19 +591,40 @@ impl Updates {
             line(ui, "验收示例，不连接更新服务。", 14., TEAL);
             return;
         }
-        ui.add_enabled_ui(self.rx.is_none() && !self.installed(),|ui|{
-            ui.horizontal_wrapped(|ui|{
+        ui.add_enabled_ui(self.rx.is_none() && !self.installed(), |ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("更新通道");
-                for (i,title) in MODES.iter().enumerate(){ui.selectable_value(&mut channel.mode,i,*title);}
+                for i in [1, 0, 2, 3] {
+                    ui.selectable_value(&mut channel.mode, i, MODES[i]);
+                }
             });
-            if channel.mode==3{
-                ui.horizontal_wrapped(|ui|{
-                    if ui.button("选择共享目录").clicked()&&let Some(p)=rfd::FileDialog::new().pick_folder(){channel.folder=p;}
-                    if channel.folder.as_os_str().is_empty(){ui.label("需包含签名清单和对应升级包");}
-                    else { ui.label(channel.folder.display().to_string()); }
+            if channel.mode == 3 {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("选择共享目录").clicked()
+                        && let Some(p) = rfd::FileDialog::new().pick_folder()
+                    {
+                        channel.folder = p;
+                    }
+                    if channel.folder.as_os_str().is_empty() {
+                        ui.label("需包含签名清单和对应升级包");
+                    } else {
+                        ui.label(channel.folder.display().to_string());
+                    }
                 });
-            }else if channel.mode!=2{
-                ui.label("备用线路通过 gh-proxy.com、ghproxy.net 读取公开文件，服务方可见请求 IP。需要时可选「仅 GitHub」。");
+            } else if channel.mode != 2 {
+                ui.label("超时自动换线并续传。加速服务可见请求 IP，详情见使用说明。")
+                    .on_hover_text("gh-proxy.com、gh-proxy.org、github.boringhex.top、ghproxy.net");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("备用地址");
+                    ui.add(
+                        eframe::egui::TextEdit::singleline(&mut channel.standby)
+                            .hint_text("可选，单位 HTTPS 更新目录")
+                            .desired_width(350.),
+                    );
+                    if !channel.standby.trim().is_empty() && !valid_base(channel.standby.trim()) {
+                        ui.colored_label(RED, "地址无效");
+                    }
+                });
             }
         });
         if self.rx.is_none() && !self.installed() && &self.channel != channel {
@@ -644,11 +685,12 @@ impl Updates {
             State::Checking | State::Installing => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(if self.installing() {
-                        "正在下载并校验更新包，请勿关闭程序…"
+                    if self.installing() {
+                        ui.label(self.progress.message());
+                        ctx.request_repaint_after(std::time::Duration::from_millis(450));
                     } else {
-                        "正在检查新版本…"
-                    });
+                        ui.label("正在检查新版本，线路超时将自动切换…");
+                    }
                 });
             }
             State::Ready(r, sources) | State::Confirm(r, sources) => {
@@ -663,6 +705,22 @@ impl Updates {
                     15.,
                     TEAL,
                 );
+                if let Ok(path) = std::env::current_exe()
+                    && let Some(dir) = path.parent()
+                {
+                    let n = transfer::cached(dir, r);
+                    if n > 0 && channel.mode != 3 {
+                        line(
+                            ui,
+                            &format!(
+                                "已下载 {:.1} MiB，确认安装后继续下载。",
+                                n as f64 / 1048576.
+                            ),
+                            13.,
+                            TEAL,
+                        );
+                    }
+                }
                 if blocked {
                     ui.label("请先保存当前工程并等待文件操作结束，确保工程目录可写。");
                 }
@@ -685,7 +743,11 @@ impl Updates {
                     let sources = sources.clone();
                     if confirm {
                         self.state = State::Installing;
-                        self.start(ctx, move || install(&r, &sources).map(State::Done));
+                        self.progress = transfer::Progress::default();
+                        let progress = self.progress.clone();
+                        self.start(ctx, move || {
+                            install(&r, &sources, &progress).map(State::Done)
+                        });
                     } else {
                         self.state = State::Confirm(r, sources);
                     }
@@ -835,6 +897,7 @@ mod tests {
         let local = Channel {
             mode: 3,
             folder: dir.path().to_owned(),
+            ..Default::default()
         };
         u.schedule(&ctx, &local, false, false, true);
         assert!(u.rx.is_none());
@@ -957,6 +1020,8 @@ mod tests {
     fn public_release() {
         let source = match std::env::var("SMART_TEST_CHANNEL").as_deref() {
             Ok("mirror") => Source::Mirror,
+            Ok("alternate") => Source::Alternate,
+            Ok("independent") => Source::Independent,
             Ok("secondary") => Source::Secondary,
             Ok("folder") => Source::Folder(std::env::var_os("SMART_TEST_SHARE").unwrap().into()),
             _ => Source::Github,
@@ -968,7 +1033,13 @@ mod tests {
             panic!("没有版本")
         };
         assert_eq!(order[0], source);
-        let staged = download(&r, &[invalid, source.clone()], temp.path()).unwrap();
+        let staged = transfer::download(
+            &r,
+            &[invalid, source.clone()],
+            temp.path(),
+            &Default::default(),
+        )
+        .unwrap();
         let bytes = fs::read(staged.path()).unwrap();
         println!(
             "{} v{} 升级包 {} 字节，程序 {} 字节，SHA256 {:x}",
